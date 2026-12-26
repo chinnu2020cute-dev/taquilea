@@ -318,6 +318,14 @@ mod tests {
         }
         assert_eq!([Some("8"), Some(" 6 "), Some("5")].map(|asked| workers(asked, true, 8, 24)), [Some(8), Some(6), None]);
     }
+
+    #[test]
+    fn lighting_split_worker_count_keeps_built_in_five_when_not_expanded() {
+        assert_eq!(split_workers(None, false), None);
+        assert_eq!(split_workers(None, true), Some(BUILT));
+        assert_eq!(split_workers(Some(8), false), None);
+        assert_eq!(split_workers(Some(8), true), Some(8));
+    }
 }
 
 unsafe extern "C" {
@@ -616,6 +624,9 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
+        if !EXPANDED.load(Ordering::Acquire) {
+            return;
+        }
         let Some(live) = LIVE.get() else { return };
         let s = live.table;
         for (i, t) in s.tables.iter().enumerate() {
@@ -894,6 +905,35 @@ pub(crate) fn counted() -> bool {
     is_count(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref())
 }
 
+/// Worker count to pass to `split::install`: `None` when lighting split is not requested,
+/// the expanded thread count when active, or the title's built-in 5 workers otherwise.
+fn split_workers(expanded: Option<usize>, wanted: bool) -> Option<usize> {
+    wanted.then(|| expanded.unwrap_or(BUILT))
+}
+
+/// Installs the lighting split and LPT scheduler for the title's built-in five
+/// recording threads when `LARP_LIGHTING_SPLIT=1` is requested without worker
+/// expansion (CPUs below 16 logical threads, or when async compute stays on).
+fn install_split_on_built(s: &'static Subrender, base: usize) {
+    let Some(threads) = split_workers(None, super::split::wanted()) else {
+        return;
+    };
+    if RUN_PHASES.load(Ordering::Acquire) == 0 {
+        // SAFETY: `base` is the mapped image of `crate::title::BUILD`, before any title thread runs.
+        let end = unsafe { larp_loader::function_ends(base, &[s.run_phases as u32]) }[0];
+        let Some(end) = end else {
+            tracing::warn!("lighting split: frame_run_render_phases at title+{:#x} is no function of the image; keeping default job order", s.run_phases);
+            return;
+        };
+        // SAFETY: as above; `detour_found` decodes and relocates the function entry.
+        if let Err(e) = unsafe { larp_loader::detour_found(base + s.run_phases, base + end as usize, run_phases as *const () as usize, &RUN_PHASES) } {
+            tracing::warn!("lighting split: frame_run_render_phases at title+{:#x} not placed: {e}; keeping default job order", s.run_phases);
+            return;
+        }
+    }
+    super::split::install(crate::title::BUILD, s, base, threads);
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -905,10 +945,14 @@ pub fn recording_threads(base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        install_split_on_built(s, base);
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
+        install_split_on_built(s, base);
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
@@ -925,6 +969,7 @@ pub fn recording_threads(base: usize) {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
+            install_split_on_built(s, base);
             return;
         }
     };
@@ -944,11 +989,14 @@ pub fn recording_threads(base: usize) {
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
-            if super::split::wanted() {
+            if let Some(threads) = split_workers(Some(threads), super::split::wanted()) {
                 super::split::install(crate::title::BUILD, s, base, threads);
             }
         }
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+        Err(e) => {
+            tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
+            install_split_on_built(s, base);
+        }
     }
 }
 
