@@ -1487,8 +1487,17 @@ impl Space {
             let mut others = Vec::new();
             let mut found = None;
             while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
-                let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
+                // (Windows gives out addresses upwards. Linux gives them out downwards: there the second one made lies in front of the first, so every
+                // other try makes the ordinary one first.)
+                let (a, b) = if others.len() % 2 == 0 {
+                    let a = self.heap(card)?;
+                    (a, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?)
+                } else {
+                    let b = self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?;
+                    (self.heap(card)?, b)
+                };
                 if b.cpu == a.cpu + card as usize {
+                    tracing::info!("PC renderer: {} MiB of the card's and {} MiB of ordinary memory in a row, try {}", card >> 20, own >> 20, others.len() + 1);
                     found = Some(vec![(card, a), (own, b)]);
                     break;
                 }
@@ -1499,6 +1508,7 @@ impl Space {
                 return Ok(found);
             }
         }
+        tracing::warn!("PC renderer: {} MiB of the card's and {} MiB of ordinary memory were never in a row: ordinary memory for all", card >> 20, own >> 20);
         Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
     }
 
