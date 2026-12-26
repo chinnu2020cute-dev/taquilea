@@ -617,7 +617,8 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 
 A program names a structure by a view in a table; it is bound as a root view (`t248` and on). `rt_pack.py` of the notes puts these rows into the
 binding data. The setting `ray_tracing` = off (`LARP_RAY_TRACING`; `LARP_PC_RENDER_RAYS=0` does the same) builds nothing: every structure is an empty one,
-and the engine is told that one of geometry takes no memory, so it keeps none for them. It counts from the start of the program.
+and the engine is told that one of geometry takes no memory, so it keeps none for them. (All but its own cubes and quads: they take theirs through
+`+0x56ABF90`, which stops the game at a breakpoint when it gets no address, so each has the least a structure can take.) It counts from the start of the program.
 
 **Programs written by hand take a table's word as a view's number** wherever they do not read constants with it. The binding data has to
 name those entries (`slot_views`), or the recorder hands out the short address the other programs understand as well, the program looks up
