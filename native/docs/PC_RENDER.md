@@ -43,9 +43,9 @@ these, never by nought.
 (DXR 1.1), enhanced barriers, and memory of the card's that the processor writes in place (resizable BAR). The first card that has all of it, in
 Windows' order for games, is the one; if there is none, the game does not start and the message says what each card lacks.
 
-Where Windows or the driver has no such heaps, NVIDIA's driver may still make them through NVAPI (`cvv.rs`, setting `nvapi_cvv = on`, `LARP_CVV=1`; from the
-next start). It is asked only if the setting is on, and is good enough if it shows the processor more than 256 MiB, which is what a card without resizable
-BAR shows. Those heaps then are what the renderer's memory for the processor is placed in.
+Where Windows or the driver has no such heaps, NVIDIA's driver may still make them through NVAPI (`cvv.rs`; `LARP_CVV=0` leaves it
+out). The check before the start (`apps/larp`'s `native/card.rs`) asks it too, and it is good enough if it shows the processor
+more than 256 MiB, which is what a card without resizable BAR shows. Those heaps then are what the renderer's memory for the processor is placed in.
 
 The device and the queue for graphics are made here, before anything asks for one, with the debug layer (`LARP_D3D12_DEBUG=1`) or the record of
 what the card is at (`LARP_D3D12_DRED=1`) in front of it if they are wanted.

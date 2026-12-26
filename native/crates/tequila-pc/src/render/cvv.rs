@@ -2,8 +2,9 @@
 //!
 //! Windows offers such heaps (`GPU_UPLOAD`) from Windows 11 24H2 on, and not for every card, however much of the card's memory the processor can
 //! reach. NVIDIA's driver makes them where Windows does not (`NvAPI_D3D12_CreateHeap2`), and says how much there is
-//! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked if the player says so (`nvapi_cvv = on`), and only where Windows has none: without either there
-//! is no renderer. With Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
+//! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked where Windows has none, unless `LARP_CVV=0` says not to (the check before the start,
+//! `apps/larp`'s `native/card.rs`, asks the same): without either there is no renderer. With Resizable BAR off a card shows up to 256 MiB, which is
+//! not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
 //! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
 //! stands in only if opted into with `LARP_PC_RENDER_SHARED=1` (slower the more of it a frame reads; by default it stays off so the classic version
@@ -151,7 +152,7 @@ fn enough(all: u64) -> bool {
 
 /// What a player whose card has none of it could do.
 pub(super) fn advice(vendor: u32) -> &'static str {
-    if vendor == NVIDIA && !ASKED.load(Relaxed) { "; if it is on, `nvapi_cvv = on` in settings.ini gets it from NVIDIA's driver" } else { "" }
+    if vendor == NVIDIA && env_off(std::env::var("LARP_CVV").ok().as_deref()) { "; NVIDIA's driver was not asked for it (LARP_CVV=0)" } else { "" }
 }
 
 /// How much of the card's memory the driver shows the processor. From here on it can make heaps of it.

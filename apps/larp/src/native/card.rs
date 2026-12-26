@@ -18,13 +18,17 @@ const IN_PLACE: &str = "Resizable BAR (is it on in the BIOS?)";
 const PATIENCE: Duration = Duration::from_secs(30);
 const NVIDIA: u32 = 0x10de;
 
+/// A card shows the processor as much of its memory without Resizable BAR (the native program's `render/cvv.rs` draws the same line).
+const LITTLE: u64 = 256 << 20;
+
 /// The card the native program would take, with its driver's version. `Err`: there is none, and what each lacks. `cvv`:
-/// the native program will ask NVIDIA's driver for the memory the processor writes, where Windows has none.
+/// the player wants NVIDIA's driver asked for the memory the processor writes, where Windows has none. The native program asks it
+/// anyway, unless `LARP_CVV` says no, and so does this: a card is not to be refused here that it would take.
 pub(super) fn ask(cvv: bool) -> Result<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut other = Command::new(std::env::current_exe()?);
-    other.arg("native-card").env("LARP_CVV", if cvv { "1" } else { "0" }).env_remove("LARP_LOG_FILE").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    other.arg("native-card").env("LARP_CVV", if cvv || !is_off(std::env::var("LARP_CVV").ok().as_deref()) { "1" } else { "0" }).env_remove("LARP_LOG_FILE").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
     let mut other = other.spawn().context("asking the graphics card")?;
     let began = Instant::now();
     let ended = loop {
@@ -101,9 +105,8 @@ struct Can {
 }
 
 impl Can {
-    /// (`asks`: NVIDIA's driver is asked for the memory the processor writes, by the program itself: a card for which it says no ends that start, and the
-    /// classic one goes on.)
-    fn of(device: &ID3D12Device, asks: bool) -> Can {
+    /// (`otherwise`: whether there is memory the processor writes in place where Windows has none.)
+    fn of(device: &ID3D12Device, otherwise: impl FnOnce() -> bool) -> Can {
         /// Noughts where the device does not know the group.
         ///
         /// # Safety
@@ -125,7 +128,7 @@ impl Can {
                 rays: asked(device, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5::default()).RaytracingTier.0,
                 barriers: asked(device, D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12::default()).EnhancedBarriersSupported.as_bool(),
                 in_place: asked(device, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16::default()).GPUUploadHeapSupported.as_bool()
-                    || asks,
+                    || otherwise(),
             }
         }
     }
@@ -147,14 +150,28 @@ impl Can {
 }
 
 /// What else could be tried for a card that lacks only what Resizable BAR / NVIDIA's driver provides.
-fn advice(lacks: &[&str], vendor: u32) -> &'static str {
-    if lacks == [IN_PLACE] && vendor == NVIDIA {
-        "; enable Resizable BAR in BIOS (if it is on, NVAPI CPU-Visible VRAM `nvapi_cvv = on` in settings.ini gets it from NVIDIA's driver; LARP_PC_RENDER_SHARED=1 opts in to the slow L0 fallback)"
-    } else if lacks == [IN_PLACE] {
-        "; enable Resizable BAR in BIOS (LARP_PC_RENDER_SHARED=1 opts in to the slow L0 fallback)"
-    } else {
-        ""
+/// (`driver`: what NVIDIA's said when it was asked.)
+fn advice(lacks: &[&str], vendor: u32, driver: Option<&Result<u64, String>>) -> String {
+    if lacks != [IN_PLACE] {
+        return String::new();
     }
+    let why = match driver {
+        Some(Ok(shows)) => format!("NVIDIA's driver shows the processor {} MiB of its memory, so it is off: ", shows >> 20),
+        Some(Err(why)) => format!("NVIDIA's driver does not offer it either ({why}): "),
+        None if vendor == NVIDIA => "NVIDIA's driver was not asked (LARP_CVV=0): ".into(),
+        None => String::new(),
+    };
+    let on = if matches!(driver, Some(Err(_))) { ", or if it is on, update Windows (11 24H2 or later) and the driver" } else { "" };
+    format!("; {why}enable Resizable BAR in BIOS{on} (LARP_PC_RENDER_SHARED=1 plays without it, very slowly)")
+}
+
+fn is_off(said: Option<&str>) -> bool {
+    said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// What NVIDIA's driver showed is more than any card shows without Resizable BAR.
+fn enough(driver: &Result<u64, String>) -> bool {
+    driver.as_ref().is_ok_and(|&shows| shows > LITTLE)
 }
 
 fn shared_fallback_allowed(env_val: Option<&str>) -> bool {
@@ -181,14 +198,19 @@ fn find() -> Result<String, String> {
                 refused.push(format!("{name} makes no Direct3D 12 device"));
                 continue;
             };
-            let asks = shared_ok || (said.VendorId == NVIDIA && std::env::var("LARP_CVV").is_ok_and(|v| v == "1"));
-            let lacks = Can::of(&device, asks).lacks();
+            // (Asked as the native program asks, and not taken for granted: it would only refuse the card itself, after its shaders were made.)
+            let asks = said.VendorId == NVIDIA && std::env::var("LARP_CVV").is_ok_and(|v| v == "1");
+            let mut driver = None;
+            let lacks = Can::of(&device, || {
+                shared_ok || asks && enough(driver.insert(larp_gpu::driver_shows(&device)))
+            })
+            .lacks();
             if lacks.is_empty() {
                 let driver = card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
                 let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
                 return Ok(format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(&said, &name, &device)));
             }
-            refused.push(format!("{name} lacks {}{}", lacks.join(", "), advice(&lacks, said.VendorId)));
+            refused.push(format!("{name} lacks {}{}", lacks.join(", "), advice(&lacks, said.VendorId, driver.as_ref())));
         }
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -218,12 +240,26 @@ mod tests {
     }
 
     #[test]
-    fn only_a_card_of_nvidias_that_lacks_nothing_else_is_told_of_its_driver() {
-        let nv = advice(&[IN_PLACE], 0x10de);
-        assert!(nv.contains("Resizable BAR in BIOS") && nv.contains("nvapi_cvv") && nv.contains("LARP_PC_RENDER_SHARED=1"));
-        let amd = advice(&[IN_PLACE], 0x1002);
-        assert!(amd.contains("Resizable BAR in BIOS") && amd.contains("LARP_PC_RENDER_SHARED=1") && !amd.contains("nvapi_cvv"));
-        assert_eq!([advice(&["mesh shaders", IN_PLACE], 0x10de), advice(&["mesh shaders"], 0x10de)], [""; 2]);
+    fn a_card_that_lacks_nothing_else_is_told_what_its_driver_said() {
+        let of = |vendor, driver: Option<Result<u64, String>>| advice(&[IN_PLACE], vendor, driver.as_ref());
+        let little = of(NVIDIA, Some(Ok(256 << 20)));
+        assert!(little.contains("256 MiB") && little.contains("it is off") && !little.contains("24H2"), "{little}");
+        let refused = of(NVIDIA, Some(Err("NvAPI_D3D12_QueryCpuVisibleVidmem: -104".into())));
+        assert!(refused.contains("-104") && refused.contains("24H2") && !refused.contains("it is off"), "{refused}");
+        assert!(of(NVIDIA, None).contains("LARP_CVV=0"));
+        let amd = of(0x1002, None);
+        assert!(!amd.contains("NVIDIA") && !amd.contains("LARP_CVV"), "{amd}");
+        for all in [&little, &refused, &amd] {
+            assert!(all.contains("enable Resizable BAR in BIOS") && all.contains("LARP_PC_RENDER_SHARED=1"), "{all}");
+        }
+        assert_eq!([advice(&["mesh shaders", IN_PLACE], NVIDIA, None), advice(&["mesh shaders"], NVIDIA, None)], [""; 2]);
+    }
+
+    #[test]
+    fn the_driver_is_asked_unless_the_player_says_no_and_has_to_show_more_than_without_resizable_bar() {
+        assert!([None, Some(""), Some("1"), Some("on")].iter().all(|&v| !is_off(v)));
+        assert!([Some("0"), Some("off"), Some(" OFF "), Some("false"), Some("no")].iter().all(|&v| is_off(v)));
+        assert_eq!([Ok(0), Ok(256 << 20), Ok((256 << 20) + 1), Ok(8 << 30), Err(String::new())].map(|d| enough(&d)), [false, false, true, true, false]);
     }
 
     #[test]

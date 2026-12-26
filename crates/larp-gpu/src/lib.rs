@@ -48,6 +48,7 @@ pub(crate) mod heapahead;
 pub(crate) mod hudless;
 #[allow(dead_code)]
 pub(crate) mod nvapi;
+pub use nvapi::driver_shows;
 pub mod nvprofile;
 #[allow(dead_code)]
 pub(crate) mod pacing;

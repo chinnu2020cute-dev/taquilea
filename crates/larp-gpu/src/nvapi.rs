@@ -129,6 +129,19 @@ fn query_cvv(device: &ID3D12Device) -> Option<(u64, u64)> {
     (status == 0 && total != 0).then_some((total, free))
 }
 
+/// How much of a card's memory NVIDIA's driver lets the processor write, in bytes, or why it does not
+/// say. For the check before the native version starts, which has a device but no renderer. Only
+/// with `LARP_CVV=1`, like everything here.
+pub fn driver_shows(device: &ID3D12Device) -> Result<u64, String> {
+    let api = api().ok_or("nvapi64.dll is not there or lacks the functions for it")?;
+    let (mut total, mut free) = (0, 0);
+    // SAFETY: live device and two writable u64 out-parameters.
+    match unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) } {
+        0 => Ok(total),
+        status => Err(format!("NvAPI_D3D12_QueryCpuVisibleVidmem: {status}")),
+    }
+}
+
 /// Pure predicate verifying that an NVAPI CVV heap allocation of `alloc_bytes` genuinely landed in
 /// local VRAM rather than being silently demoted to system memory (`NON_LOCAL`) by the driver.
 pub(crate) fn verify_cvv_local_placement(
