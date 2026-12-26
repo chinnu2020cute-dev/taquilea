@@ -442,7 +442,7 @@ mod tests {
             return;
         }
         let all = cards().unwrap();
-        let enough = all.iter().any(|(card, _)| device_of(card).is_ok_and(|device| Can::of(&device, 0).lacks().is_empty()));
-        assert!(enough, "{:?}", all.iter().map(|(card, _)| device_of(card).map(|d| Can::of(&d, 0))).collect::<Vec<_>>());
+        let enough = all.iter().any(|(card, said)| device_of(card).is_ok_and(|device| Can::of(&device, said.VendorId).lacks().is_empty()));
+        assert!(enough, "{:?}", all.iter().map(|(card, said)| device_of(card).map(|d| Can::of(&d, said.VendorId))).collect::<Vec<_>>());
     }
 }

@@ -105,6 +105,11 @@ engine's frames while another program is in front; both are off by themselves.
 reserved buffers of 4 GiB, one every 2 GiB; card memory stands behind the 64 KiB granules that hold buffers, from the first buffer there until
 six frames after the last one went (frames that count, see below). It is card memory the processor writes in place (`GPU_UPLOAD`, resizable BAR).
 
+* **Without resizable BAR the engine's buffers lie twice** (`LARP_PC_RENDER_SHARED=1`; `cvv::staged`). The processor writes ordinary memory, and the
+  mappings' queue copies exactly those bytes to the card's, behind the mappings and in front of the same signal (`mapper.rs`): every queue waits for
+  that already. In a frame of the city that is 18 MiB in 160 pieces, of about 2 GiB of buffers. `space_cost.rs` measures it, on an RTX 4060 (PCIe 4.0
+  x8) and not in the game: 16 MiB read from all over take the card 0.65 ms, as with resizable BAR, and 46 ms over the bus (`=bus`); a round of those
+  writes and reads takes 4.4 ms instead of 3.6. The first 120 MiB of the frames' data stay ordinary memory the card reads over the bus.
 * **What the engine only writes lies in the card's memory. What it reads back lies in ordinary memory, with a copy on the card.** The processor
   needs 649 ns to read a word of the card's memory and 10 ns for one of its own; with the whole block of the frames' data (220 MiB: arena, frame
   heaps, the pool of materials' constants) on the card the game ran at 12 frames a second. So the first 120 MiB, which the engine only writes, are
@@ -1070,7 +1075,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
 | `LARP_PC_RENDER_ROWS_SAID=1` | the log says each of those copies |
 | `LARP_PC_RENDER_ROWS_LATE=0` | a list of a compute queue copies its rows in front of its word, and the graphics queue waits for that too ("What the processor reads") |
-| `LARP_PC_RENDER_SHARED=1` | a card whose memory the processor cannot write in place (Resizable BAR is off, an older Windows) draws with this renderer all the same, out of ordinary memory: slower than with it. Otherwise the classic version draws there (`cvv.rs`) |
+| `LARP_PC_RENDER_SHARED=1` | a card whose memory the processor cannot write in place (Resizable BAR is off, an older Windows) draws with this renderer all the same (an experiment): the processor writes ordinary memory, from where it is copied to the card's ("Memory"). `bus`: the card reads that memory over the bus instead, which is far slower. Otherwise the classic version draws there (`cvv.rs`) |
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LARP_CVV=1`) |

@@ -182,7 +182,7 @@ fn advice(lacks: &[&str], vendor: u32, driver: Option<&Result<u64, String>>, win
     }
     if !windows {
         return "; Windows before 11 24H2 needs Developer Mode for it: turn that on in Windows' Settings (For developers), and Resizable BAR in the BIOS if it is off \
-                (LARP_PC_RENDER_SHARED=1 plays without either, very slowly)"
+                (LARP_PC_RENDER_SHARED=1 tries it without either, an experiment)"
             .into();
     }
     let why = match driver {
@@ -192,7 +192,7 @@ fn advice(lacks: &[&str], vendor: u32, driver: Option<&Result<u64, String>>, win
         None => String::new(),
     };
     let on = if matches!(driver, Some(Err(_))) { ", or if it is on, update Windows (11 24H2 or later) and the driver" } else { "" };
-    format!("; {why}enable Resizable BAR in BIOS{on} (LARP_PC_RENDER_SHARED=1 plays without it, very slowly)")
+    format!("; {why}enable Resizable BAR in BIOS{on} (LARP_PC_RENDER_SHARED=1 tries it without, an experiment)")
 }
 
 fn is_off(said: Option<&str>) -> bool {
@@ -205,7 +205,7 @@ fn enough(driver: &Result<u64, String>) -> bool {
 }
 
 fn shared_fallback_allowed(env_val: Option<&str>) -> bool {
-    env_val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    env_val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "bus"))
 }
 
 /// The first card that can do all of it, in the order the native program looks at them.
@@ -265,7 +265,7 @@ mod tests {
         for off in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("false"), Some("no"), Some(" 0 ")] {
             assert!(!shared_fallback_allowed(off), "expected off for {off:?}");
         }
-        for on in ["1", "on", "ON", "true", "yes", " 1 ", " True "] {
+        for on in ["1", "on", "ON", "true", "yes", " 1 ", " True ", "bus"] {
             assert!(shared_fallback_allowed(Some(on)), "expected on for {on:?}");
         }
     }

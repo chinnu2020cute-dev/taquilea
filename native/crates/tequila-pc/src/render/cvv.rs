@@ -8,9 +8,10 @@
 //! `LARP_CVV=0` says not to (the check before the start, `apps/larp`'s `native/card.rs`, asks the same): without either there is no renderer. With
 //! Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
-//! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
-//! stands in only if opted into with `LARP_PC_RENDER_SHARED=1` (slower the more of it a frame reads; by default it stays off so the classic version
-//! draws instead). A heap that NVIDIA's driver refuses comes from ordinary memory as well. (After `space.rs` of LarpSandwich Native by MochaMishu,
+//! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory stands in only if opted into with
+//! `LARP_PC_RENDER_SHARED=1` (by default it stays off so the classic version draws instead). What the processor writes for the engine's buffers is
+//! copied from there to the card's memory ([`staged`]); what the engine writes in place, the block of the frames' data, the card reads over the bus.
+//! With `LARP_PC_RENDER_SHARED=bus` it reads all of it so, which is slower the more of it a frame reads. A heap that NVIDIA's driver refuses comes from ordinary memory as well. (After `space.rs` of LarpSandwich Native by MochaMishu,
 //! GPL-3.0-or-later, where it is what every such card gets.)
 //!
 //! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both. `LARP_CVV=0` skips NVIDIA's driver path.
@@ -93,7 +94,7 @@ fn env_off(value: Option<&str>) -> bool {
 }
 
 fn shared_enabled_from(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "bus"))
 }
 
 fn nvapi_allowed_from(env_cvv: Option<&str>, _asked: bool) -> bool {
@@ -104,6 +105,22 @@ fn nvapi_allowed_from(env_cvv: Option<&str>, _asked: bool) -> bool {
 fn shared() -> bool {
     static SHARED: OnceLock<bool> = OnceLock::new();
     *SHARED.get_or_init(|| shared_enabled_from(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref()))
+}
+
+/// `LARP_PC_RENDER_SHARED=bus`: the card reads all of it over the bus.
+fn over_the_bus(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("bus"))
+}
+
+fn bus() -> bool {
+    static BUS: OnceLock<bool> = OnceLock::new();
+    *BUS.get_or_init(|| over_the_bus(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref()))
+}
+
+/// Whether what the processor writes for the engine's buffers lies in ordinary memory and is copied to the card's from there, for want of memory
+/// both reach (`space.rs`).
+pub(super) fn staged(device: &ID3D12Device) -> bool {
+    !on_card(device) && shared() && !bus()
 }
 
 /// What Windows says of such heaps on this card.
@@ -131,10 +148,10 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
     }
     if shared() {
         USING_SHARED.store(true, Relaxed);
-        tracing::warn!("PC renderer: the processor cannot write this card's memory in place{}: running Native out of ordinary memory (LARP_PC_RENDER_SHARED=1), which is very slow (10-15 FPS). Unset LARP_PC_RENDER_SHARED to use Classic.", why());
+        tracing::warn!("PC renderer: the processor cannot write this card's memory in place{}: {}. Unset LARP_PC_RENDER_SHARED to use Classic.", why(), if bus() { "the card reads all of it over the bus (LARP_PC_RENDER_SHARED=bus), which is very slow" } else { "it writes ordinary memory, and that is copied to the card's (LARP_PC_RENDER_SHARED=1, an experiment)" });
         true
     } else {
-        tracing::warn!("PC renderer: the processor cannot write this card's memory in place{}: Classic draws instead (LARP_PC_RENDER_SHARED=1 forces Native out of ordinary memory, very slowly)", why());
+        tracing::warn!("PC renderer: the processor cannot write this card's memory in place{}: Classic draws instead (LARP_PC_RENDER_SHARED=1 tries Native all the same, an experiment)", why());
         false
     }
 }
@@ -178,10 +195,10 @@ pub(super) fn has(device: &ID3D12Device) -> bool {
     on_card(device) || shared()
 }
 
-/// For tests: with `LARP_PC_RENDER_GPU_UPLOAD=0` all of them try the driver's.
+/// For tests: with `LARP_PC_RENDER_GPU_UPLOAD=0` all of them try the driver's, and with `LARP_CVV=0` besides none of either.
 #[cfg(test)]
 pub(super) fn tried(device: &ID3D12Device) {
-    if !by_windows(device) {
+    if !by_windows(device) && nvapi_allowed_from(std::env::var("LARP_CVV").ok().as_deref(), false) {
         let _ = seen(device).inspect_err(|why| println!("nothing of the driver's: {why}"));
     }
 }
@@ -303,9 +320,10 @@ mod tests {
         for off in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("false"), Some("no"), Some(" 0 ")] {
             assert!(!shared_enabled_from(off), "expected off for {off:?}");
         }
-        for on in ["1", "on", "ON", "true", "yes", " 1 ", " True "] {
+        for on in ["1", "on", "ON", "true", "yes", " 1 ", " True ", "bus"] {
             assert!(shared_enabled_from(Some(on)), "expected on for {on:?}");
         }
+        assert!(over_the_bus(Some(" Bus ")) && !over_the_bus(Some("1")) && !over_the_bus(None));
     }
 
     #[test]

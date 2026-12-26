@@ -7,7 +7,11 @@
 //! To ask the queue takes 20 to 40 microseconds, for one tile or for a hundred, and to be told when it is done as long again. When a street comes into sight
 //! a thousand buffers do, all at once. So what is asked for is only written down ([`Mapper::map`]), and goes to the queue in one go: a moment later, by a
 //! thread that does nothing else ([`Mapper::work`]), or at the latest when lists are submitted.
+//!
+//! Where the processor cannot write the card's memory (`cvv.rs`), what it wrote lies in ordinary memory and is copied from there to the card's by the same
+//! queue, behind the mappings and in front of the same signal ([`Mapper::copy`]): so it is there for whoever waits for those.
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -35,9 +39,25 @@ struct Asked {
     row: Row,
 }
 
+/// Bytes that lie at the same place in two buffers, the processor's and the card's.
+pub(super) struct Bytes {
+    pub(super) from: ID3D12Resource,
+    pub(super) to: ID3D12Resource,
+    pub(super) at: u64,
+    pub(super) len: u64,
+}
+
+/// What the queue's copies are recorded with.
+struct Copier {
+    list: Option<ID3D12GraphicsCommandList>,
+    /// What the card may be at yet, with the fence's value behind it: the memory of the lists, and the buffers.
+    under_way: VecDeque<(u64, ID3D12CommandAllocator, Vec<Bytes>)>,
+}
+
 /// What the queue has not been told yet.
 struct Pending {
     rows: Vec<Asked>,
+    copies: Vec<Bytes>,
     /// The fence is given this behind them.
     value: u64,
     /// The thread that goes to the queue sleeps until somebody wakes it.
@@ -52,7 +72,9 @@ pub(crate) struct Mapper {
     /// There is something for the thread.
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
-    telling: Mutex<()>,
+    telling: Mutex<Copier>,
+    copied: AtomicU64,
+    copied_bytes: AtomicU64,
     /// The last value the queue was asked for.
     told: AtomicU64,
     calls: AtomicU64,
@@ -96,9 +118,11 @@ impl Mapper {
         let made = Arc::new(Mapper {
             queue,
             fence,
-            pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false }),
+            pending: Mutex::new(Pending { rows: Vec::new(), copies: Vec::new(), value: 1, asleep: false }),
             some: Condvar::new(),
-            telling: Mutex::new(()),
+            telling: Mutex::new(Copier { list: None, under_way: VecDeque::new() }),
+            copied: AtomicU64::new(0),
+            copied_bytes: AtomicU64::new(0),
             told: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
@@ -129,32 +153,92 @@ impl Mapper {
         }
     }
 
+    /// Copies what the processor wrote to where the card reads it, for lists that are submitted from now on. The bytes are written already; if they are
+    /// written again before the card has come to them, that is another copy, behind this one.
+    pub(super) fn copy(&self, copies: impl IntoIterator<Item = Bytes>) {
+        let mut p = self.pending();
+        let before = p.copies.len();
+        for c in copies {
+            match p.copies.last_mut() {
+                // (Nothing between two of them is copied along: the card may have written there.)
+                Some(l) if l.to == c.to && l.at + l.len == c.at => l.len += c.len,
+                _ => p.copies.push(c),
+            }
+        }
+        let asleep = p.copies.len() != before && std::mem::take(&mut p.asleep);
+        drop(p);
+        if asleep {
+            self.some.notify_one();
+        }
+    }
+
     /// Everything mapped so far is so once the fence has come to this value ([`Self::done`]).
     pub(super) fn sent(&self) -> u64 {
         let p = self.pending();
-        p.value - u64::from(p.rows.is_empty())
+        p.value - u64::from(p.rows.is_empty() && p.copies.is_empty())
     }
 
     /// Tells the queue of what it does not know yet.
     pub(super) fn tell(&self) -> Result<(), String> {
-        let _one = self.telling.lock().unwrap_or_else(|e| e.into_inner());
-        let (asked, value) = {
+        let mut copier = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        let (asked, copies, value) = {
             let mut p = self.pending();
-            if p.rows.is_empty() {
+            if p.rows.is_empty() && p.copies.is_empty() {
                 return Ok(());
             }
             p.value += 1;
-            (std::mem::take(&mut p.rows), p.value - 1)
+            (std::mem::take(&mut p.rows), std::mem::take(&mut p.copies), p.value - 1)
         };
         let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
         let rows: Vec<_> = asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)).collect();
         for (n, rows) in calls(&rows) {
             self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows);
         }
+        let copied = if copies.is_empty() { Ok(()) } else { self.run(&mut copier, copies, value) };
         // SAFETY: our queue and fence.
         let done = unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"));
         self.told.store(value, Release);
-        done
+        copied.and(done)
+    }
+
+    /// Runs copies on the queue; the fence comes to `value` behind them.
+    fn run(&self, c: &mut Copier, copies: Vec<Bytes>, value: u64) -> Result<(), String> {
+        let done = self.done();
+        let mut used = None;
+        while c.under_way.front().is_some_and(|(n, ..)| *n <= done) {
+            used = c.under_way.pop_front().map(|(_, memory, _)| memory);
+        }
+        // SAFETY: a list of ours, recorded by whoever holds the lock and with memory the card is through with; places inside both buffers, which are
+        // kept until it is through with this one too.
+        unsafe {
+            let device = || {
+                let mut device: Option<ID3D12Device> = None;
+                self.queue.GetDevice(&mut device).map_err(err("the queue's device"))?;
+                device.ok_or_else(|| String::from("no device"))
+            };
+            let memory: ID3D12CommandAllocator = match used {
+                Some(memory) => memory,
+                None => device()?.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).map_err(err("memory for copies"))?,
+            };
+            memory.Reset().map_err(err("the copies' memory"))?;
+            let list = match &c.list {
+                Some(list) => {
+                    list.Reset(&memory, None).map_err(err("the copies' list"))?;
+                    list.clone()
+                }
+                None => device()?.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &memory, None).map_err(err("a list of copies"))?,
+            };
+            c.list = Some(list.clone());
+            copies.iter().for_each(|b| list.CopyBufferRegion(&b.to, b.at, &b.from, b.at, b.len));
+            let closed = list.Close().map_err(err("the copies"));
+            if closed.is_ok() {
+                self.queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("the copies' list"))?)]);
+            }
+            self.copied.fetch_add(copies.len() as u64, Relaxed);
+            self.copied_bytes.fetch_add(copies.iter().map(|b| b.len).sum(), Relaxed);
+            c.under_way.push_back((value, memory, copies));
+            closed
+        }
     }
 
     fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
@@ -189,7 +273,7 @@ impl Mapper {
     pub(crate) fn work(&self) {
         loop {
             let mut p = self.pending();
-            while p.rows.is_empty() {
+            while p.rows.is_empty() && p.copies.is_empty() {
                 p.asleep = true;
                 p = self.some.wait(p).unwrap_or_else(|e| e.into_inner());
             }
@@ -234,7 +318,11 @@ impl Mapper {
 
     pub(crate) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
-        format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
+        let copies = match n(&self.copied) {
+            0 => String::new(),
+            copies => format!("; {copies} copies to the card with {} MiB", n(&self.copied_bytes) >> 20),
+        };
+        format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times{copies}", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
     }
 }
 
