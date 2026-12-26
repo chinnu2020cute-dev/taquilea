@@ -21,6 +21,11 @@ const NVIDIA: u32 = 0x10de;
 /// A card shows the processor as much of its memory without Resizable BAR (the native program's `render/cvv.rs` draws the same line).
 const LITTLE: u64 = 256 << 20;
 
+/// Windows has memory of the card that the processor writes by itself from this build on (11 24H2).
+const ITSELF: u32 = 26100;
+/// `D3D12GPUUploadHeapsOnUnsupportedOS` of `d3d12.h`: an older one has it for a program that asks, in its developer mode.
+const ON_OLDER: windows::core::GUID = windows::core::GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
+
 /// The card the native program would take, with its driver's version. `Err`: there is none, and what each lacks. `cvv`:
 /// the player wants NVIDIA's driver asked for the memory the processor writes, where Windows has none. The native program asks it
 /// anyway, unless `LARP_CVV` says no, and so does this: a card is not to be refused here that it would take.
@@ -149,11 +154,36 @@ impl Can {
     }
 }
 
+/// Windows' build; nought: not known.
+fn windows_build() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    let mut said = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    // SAFETY: a structure of the size it says.
+    if unsafe { windows_sys::Wdk::System::SystemServices::RtlGetVersion(&mut said) } == 0 { said.dwBuildNumber } else { 0 }
+}
+
+fn asks_windows(build: u32, wine: bool, switch: Option<&str>) -> bool {
+    !wine && !is_off(switch) && (1..ITSELF).contains(&build)
+}
+
+/// Asks an older Windows for memory of the card that the processor writes, as the native program does before its first device. `false`: it was
+/// asked and refused, for its developer mode is off.
+fn ask_windows() -> bool {
+    let asks = asks_windows(windows_build(), larp_gpu::on_wine(), std::env::var("LARP_UPLOAD_HEAPS_OPT_IN").ok().as_deref());
+    // SAFETY: one feature that takes no configuration; this process has made no device yet.
+    !asks || unsafe { D3D12EnableExperimentalFeatures(1, &ON_OLDER, None, None) }.is_ok()
+}
+
 /// What else could be tried for a card that lacks only what Resizable BAR / NVIDIA's driver provides.
-/// (`driver`: what NVIDIA's said when it was asked.)
-fn advice(lacks: &[&str], vendor: u32, driver: Option<&Result<u64, String>>) -> String {
+/// (`driver`: what NVIDIA's said when it was asked. `windows`: not refused by an older Windows.)
+fn advice(lacks: &[&str], vendor: u32, driver: Option<&Result<u64, String>>, windows: bool) -> String {
     if lacks != [IN_PLACE] {
         return String::new();
+    }
+    if !windows {
+        return "; Windows before 11 24H2 needs Developer Mode for it: turn that on in Windows' Settings (For developers), and Resizable BAR in the BIOS if it is off \
+                (LARP_PC_RENDER_SHARED=1 plays without either, very slowly)"
+            .into();
     }
     let why = match driver {
         Some(Ok(shows)) => format!("NVIDIA's driver shows the processor {} MiB of its memory, so it is off: ", shows >> 20),
@@ -181,6 +211,7 @@ fn shared_fallback_allowed(env_val: Option<&str>) -> bool {
 /// The first card that can do all of it, in the order the native program looks at them.
 fn find() -> Result<String, String> {
     let mut refused = Vec::new();
+    let windows = ask_windows();
     let shared_ok = shared_fallback_allowed(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref());
     // SAFETY: plain creations and queries.
     unsafe {
@@ -210,7 +241,7 @@ fn find() -> Result<String, String> {
                 let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
                 return Ok(format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(&said, &name, &device)));
             }
-            refused.push(format!("{name} lacks {}{}", lacks.join(", "), advice(&lacks, said.VendorId, driver.as_ref())));
+            refused.push(format!("{name} lacks {}{}", lacks.join(", "), advice(&lacks, said.VendorId, driver.as_ref(), windows)));
         }
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -241,7 +272,7 @@ mod tests {
 
     #[test]
     fn a_card_that_lacks_nothing_else_is_told_what_its_driver_said() {
-        let of = |vendor, driver: Option<Result<u64, String>>| advice(&[IN_PLACE], vendor, driver.as_ref());
+        let of = |vendor, driver: Option<Result<u64, String>>| advice(&[IN_PLACE], vendor, driver.as_ref(), true);
         let little = of(NVIDIA, Some(Ok(256 << 20)));
         assert!(little.contains("256 MiB") && little.contains("it is off") && !little.contains("24H2"), "{little}");
         let refused = of(NVIDIA, Some(Err("NvAPI_D3D12_QueryCpuVisibleVidmem: -104".into())));
@@ -252,7 +283,17 @@ mod tests {
         for all in [&little, &refused, &amd] {
             assert!(all.contains("enable Resizable BAR in BIOS") && all.contains("LARP_PC_RENDER_SHARED=1"), "{all}");
         }
-        assert_eq!([advice(&["mesh shaders", IN_PLACE], NVIDIA, None), advice(&["mesh shaders"], NVIDIA, None)], [""; 2]);
+        assert_eq!([advice(&["mesh shaders", IN_PLACE], NVIDIA, None, true), advice(&["mesh shaders"], NVIDIA, None, false)], [""; 2]);
+    }
+
+    #[test]
+    fn a_windows_without_such_memory_is_asked_for_it_and_its_refusal_is_told() {
+        assert!([19045, 22631, ITSELF - 1].iter().all(|&build| asks_windows(build, false, None)));
+        assert!([0, ITSELF, 26300].iter().all(|&build| !asks_windows(build, false, None)));
+        assert!(!asks_windows(19045, true, None) && !asks_windows(19045, false, Some("off")));
+        assert!(windows_build() > 10_000);
+        let said = advice(&[IN_PLACE], NVIDIA, Some(&Err("-104".into())), false);
+        assert!(said.contains("Developer Mode") && said.contains("LARP_PC_RENDER_SHARED=1") && !said.contains("driver"), "{said}");
     }
 
     #[test]

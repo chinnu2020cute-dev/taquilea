@@ -1,10 +1,12 @@
 //! Memory of the card's that the processor writes in place, by NVIDIA's driver: for its cards of which Windows says they have none.
 //!
 //! Windows offers such heaps (`GPU_UPLOAD`) from Windows 11 24H2 on, and not for every card, however much of the card's memory the processor can
-//! reach. NVIDIA's driver makes them where Windows does not (`NvAPI_D3D12_CreateHeap2`), and says how much there is
-//! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked where Windows has none, unless `LARP_CVV=0` says not to (the check before the start,
-//! `apps/larp`'s `native/card.rs`, asks the same): without either there is no renderer. With Resizable BAR off a card shows up to 256 MiB, which is
-//! not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
+//! reach. On an older Windows, 10 included, Microsoft's runtime beside the program has them too, for a program that asks before it makes its first
+//! device and only in Windows' developer mode ([`ask_windows`], as Darner does; `LARP_UPLOAD_HEAPS_OPT_IN=0`: not asked). NVIDIA's driver
+//! answers -104 on Windows 10 even where Resizable BAR is on, so there this is the only way. NVIDIA's driver makes them where Windows does not
+//! (`NvAPI_D3D12_CreateHeap2`), and says how much there is (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked where Windows has none, unless
+//! `LARP_CVV=0` says not to (the check before the start, `apps/larp`'s `native/card.rs`, asks the same): without either there is no renderer. With
+//! Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
 //! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
 //! stands in only if opted into with `LARP_PC_RENDER_SHARED=1` (slower the more of it a frame reads; by default it stays off so the classic version
@@ -44,12 +46,41 @@ type CreateHeap = unsafe extern "C" fn(*mut c_void, *const D3D12_HEAP_DESC, *con
 static ASKED: AtomicBool = AtomicBool::new(false);
 /// True once we actually fell back to `L0` ordinary system memory (ReBAR off or CVV exhausted).
 static USING_SHARED: AtomicBool = AtomicBool::new(false);
+/// Windows is too old to have such heaps by itself, was asked for them, and refused: developer mode is off.
+static REFUSED: AtomicBool = AtomicBool::new(false);
 /// How heaps are made, once a card gets them this way.
 static MAKES: OnceLock<CreateHeap> = OnceLock::new();
 
 /// Whether the renderer has placed any GPU-upload heap in `L0` shared system memory.
 pub(super) fn using_shared_fallback() -> bool {
     USING_SHARED.load(Relaxed)
+}
+
+/// Windows has such heaps by itself from this build on (11 24H2).
+const ITSELF: u32 = 26100;
+/// `D3D12GPUUploadHeapsOnUnsupportedOS` of `d3d12.h`.
+const ON_OLDER: GUID = GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
+
+fn asks_windows(build: Option<u32>, wine: bool, switch: Option<&str>) -> bool {
+    !wine && !env_off(switch) && build.is_some_and(|build| build < ITSELF)
+}
+
+/// Asks an older Windows for such heaps. Before the first device: those made earlier are lost by it.
+pub(super) fn ask_windows() {
+    use crate::panels::f1::base::rig;
+    let build = rig::windows_build();
+    if !asks_windows(build, rig::on_wine(), std::env::var("LARP_UPLOAD_HEAPS_OPT_IN").ok().as_deref()) {
+        return;
+    }
+    let build = build.unwrap_or_default();
+    // SAFETY: one feature that takes no configuration, before there is a device.
+    match unsafe { D3D12EnableExperimentalFeatures(1, &ON_OLDER, None, None) } {
+        Ok(()) => tracing::info!("PC renderer: Windows build {build} was asked for memory of the card the processor writes in place, and agreed"),
+        Err(why) => {
+            REFUSED.store(true, Relaxed);
+            tracing::warn!("PC renderer: Windows build {build} has memory of the card the processor writes in place only in Developer Mode, which is off ({why})");
+        }
+    }
 }
 
 /// What the setting says. Before the card is chosen.
@@ -100,11 +131,20 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
     }
     if shared() {
         USING_SHARED.store(true, Relaxed);
-        tracing::warn!("PC renderer: Resizable BAR is OFF — running Native on L0 shared system memory fallback (LARP_PC_RENDER_SHARED=1); expect severe performance loss (10-15 FPS). Enable Resizable BAR in BIOS or unset LARP_PC_RENDER_SHARED to use Classic.");
+        tracing::warn!("PC renderer: the processor cannot write this card's memory in place{}: running Native out of ordinary memory (LARP_PC_RENDER_SHARED=1), which is very slow (10-15 FPS). Unset LARP_PC_RENDER_SHARED to use Classic.", why());
         true
     } else {
-        tracing::warn!("PC renderer: Resizable BAR is OFF (processor cannot write VRAM in place); Native renderer will fall back to Classic for better performance. Enable Resizable BAR in BIOS (or set LARP_PC_RENDER_SHARED=1 to force slow L0 fallback).");
+        tracing::warn!("PC renderer: the processor cannot write this card's memory in place{}: Classic draws instead (LARP_PC_RENDER_SHARED=1 forces Native out of ordinary memory, very slowly)", why());
         false
+    }
+}
+
+/// Why there is none, as far as it is known.
+fn why() -> &'static str {
+    if REFUSED.load(Relaxed) {
+        " (Windows before 11 24H2 needs Developer Mode for it, and Resizable BAR in the BIOS)"
+    } else {
+        " (is Resizable BAR on in the BIOS?)"
     }
 }
 
@@ -152,6 +192,9 @@ fn enough(all: u64) -> bool {
 
 /// What a player whose card has none of it could do.
 pub(super) fn advice(vendor: u32) -> &'static str {
+    if REFUSED.load(Relaxed) {
+        return "; this Windows (before 11 24H2) has it only in Developer Mode: turn that on in Settings, For developers";
+    }
     if vendor == NVIDIA && env_off(std::env::var("LARP_CVV").ok().as_deref()) { "; NVIDIA's driver was not asked for it (LARP_CVV=0)" } else { "" }
 }
 
@@ -245,6 +288,14 @@ mod tests {
     #[test]
     fn as_much_as_without_resizable_bar_is_too_little() {
         assert_eq!([0, 256 << 20, (256 << 20) + 1, 12 << 30].map(enough), [false, false, true, true]);
+    }
+
+    #[test]
+    fn only_a_windows_without_such_heaps_is_asked_for_them() {
+        assert!([19045, 22631, ITSELF - 1].iter().all(|&build| asks_windows(Some(build), false, None)));
+        assert!([Some(ITSELF), Some(26300), None].iter().all(|&build| !asks_windows(build, false, None)));
+        assert!(!asks_windows(Some(19045), true, None) && !asks_windows(Some(19045), false, Some("0")));
+        assert_eq!(format!("{ON_OLDER:?}"), "45DC51F3-767F-4588-B206-0BAA2B16FBAE");
     }
 
     #[test]
