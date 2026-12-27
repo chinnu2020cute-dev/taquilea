@@ -23,6 +23,10 @@ cbuffer Set : register(b0) {
     uint two;
     /// The card counted the groups of the engine's dispatch: with none it wrote nothing, and there is nothing to do.
     uint counted;
+    /// Surfaces rougher than this keep what the engine's own passes made of the rays (1: none do).
+    float rough_cutoff;
+    /// So many of the 81 pixels around one at least face and shine as it does, or it keeps the engine's too (0: none do).
+    uint min_alike;
 };
 static const float max_rough_diff = 0.1;
 Texture2D<float4> samples : register(t0);
@@ -219,6 +223,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         store_sample(dtid.xy, filled ? 0.0 : own_rgb);
         return;
     }
+    // One raw ray a pixel on a rough surface is more noise than Ray Reconstruction smooths away: brushed metal and rough paint turn grainy. There the
+    // engine's own result, which it has just written, stays.
+    if (rough_cutoff < 1.0 && yr0.y > rough_cutoff) {
+        return;
+    }
 
     float y0 = yr0.x;
     float r0 = yr0.y;
@@ -240,6 +249,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
             sum_w2 += w2n;
             cnt_w2 += 1.0;
         }
+    }
+    // A small or thin thing (a door handle, a hinge, a screw) has too few pixels alike for Ray Reconstruction to gather what one raw ray each leaves
+    // out, and stays grainy where a wall or a railing of the same metal does not. It keeps the engine's own as well.
+    if (cnt_w2 < float(min_alike)) {
+        return;
     }
     float w1_0 = 1.0 / (1.0 + s1 * y0);
     float w1_m = w1m_tile[gtid.y * 16u + gtid.x];

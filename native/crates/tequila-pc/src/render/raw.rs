@@ -66,6 +66,65 @@ pub(super) fn wanted() -> bool {
     wants(of("LARP_RR_RAW_TITLE").as_deref(), of("LARP_RR_RAW").as_deref(), ASKED.load(Relaxed)).0
 }
 
+/// How rough a surface may be and still have its raw rays: the rougher ones keep what the engine's own passes made of them. One raw ray a pixel on
+/// brushed metal or rough paint is more noise than Ray Reconstruction smooths away, and those turn grainy; water, glass, wet roads and polished cars,
+/// which are what it is for, lie well below.
+const ROUGH: f32 = 0.35;
+
+/// `LARP_RR_RAW_ROUGH`: a roughness between 0 and 1 (none: [`ROUGH`]); `1`, `all` or `off` give every surface its raw rays, as before. And what is to
+/// be said of it.
+fn rough_from(said: Option<&str>) -> (f32, Option<String>) {
+    let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else { return (ROUGH, None) };
+    if matches!(said.as_str(), "all" | "off") {
+        return (1.0, None);
+    }
+    match said.parse::<f32>() {
+        Ok(v) if v >= 1.0 => (1.0, None),
+        Ok(v) if v > 0.0 => (v, None),
+        _ => (ROUGH, Some(format!("LARP_RR_RAW_ROUGH={said}: a roughness between 0 and 1, or `all`, is known; {ROUGH} it is"))),
+    }
+}
+
+/// How many of the 81 pixels around one (itself among them) must face and shine as it does for its raw rays: fewer, and it is a small or thin thing that
+/// keeps the engine's own. A door handle or a hinge has a few, the corner of a wall 25, its edge 45.
+const ALIKE: u32 = 20;
+
+/// `LARP_RR_RAW_ALIKE`: 0 to 81 (none: [`ALIKE`]); 0 or `off` give small things their raw rays, as before. And what is to be said of it.
+fn alike_from(said: Option<&str>) -> (u32, Option<String>) {
+    let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else { return (ALIKE, None) };
+    if said == "off" {
+        return (0, None);
+    }
+    match said.parse::<u32>() {
+        Ok(n) if n <= 81 => (n, None),
+        _ => (ALIKE, Some(format!("LARP_RR_RAW_ALIKE={said}: a number from 0 to 81, or `off`, is known; {ALIKE} it is"))),
+    }
+}
+
+/// What [`alike_from`] comes to in this run.
+fn alike() -> u32 {
+    static ALIKE_NOW: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ALIKE_NOW.get_or_init(|| {
+        let (alike, why) = alike_from(std::env::var("LARP_RR_RAW_ALIKE").ok().as_deref());
+        if let Some(why) = why {
+            tracing::warn!("Max Ray Tracing: {why}");
+        }
+        alike
+    })
+}
+
+/// What [`rough_from`] comes to in this run.
+fn rough() -> f32 {
+    static ROUGHEST: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *ROUGHEST.get_or_init(|| {
+        let (rough, why) = rough_from(std::env::var("LARP_RR_RAW_ROUGH").ok().as_deref());
+        if let Some(why) = why {
+            tracing::warn!("Max Ray Tracing: {why}");
+        }
+        rough
+    })
+}
+
 /// The programs that say which rays are traced, and for what surfaces. The last writes how smooth surfaces are.
 const OPAQUE: u64 = 0xfd83_93c7_f4e0_e3da;
 const CULL: u64 = 0x03e3_e267_83a5_799b;
@@ -135,6 +194,16 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
         Ok(()) => {
             ARMED.store(true, Relaxed);
             tracing::info!("Max Ray Tracing: the engine is changed for it: Ray Reconstruction gets every ray of what is mirrored as it came");
+            let rough = rough();
+            if rough < 1.0 {
+                tracing::info!("Max Ray Tracing: surfaces rougher than {rough} keep the engine's own reflections (LARP_RR_RAW_ROUGH)");
+            } else {
+                tracing::info!("Max Ray Tracing: every surface has its raw rays (LARP_RR_RAW_ROUGH)");
+            }
+            match alike() {
+                0 => tracing::info!("Max Ray Tracing: small things have their raw rays too (LARP_RR_RAW_ALIKE)"),
+                n => tracing::info!("Max Ray Tracing: what has fewer than {n} of 81 pixels alike around it keeps the engine's own reflections (LARP_RR_RAW_ALIKE)"),
+            }
             Ok(())
         }
         Err(Refused::AsItWas(why)) => {
@@ -334,7 +403,7 @@ fn make_passes(device: &ID3D12Device) -> Result<(), String> {
     let mut passes = held(&PASSES);
     if passes.is_none() {
         *passes = Some(Passes {
-            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 5, 4, 2, 3)?,
+            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 7, 4, 2, 3)?,
             layers: Pass::with_buffers(device, include_bytes!("../../shaders/raw_layers.dxil"), 4, 2, 2, 1)?,
             distance: Pass::new(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1)?,
         });
@@ -361,13 +430,17 @@ struct Energy<'a> {
     counted: Option<u64>,
     size: [u32; 2],
     half: bool,
+    /// Rougher surfaces keep the engine's own (1: none).
+    rough: f32,
+    /// What has fewer pixels alike around it keeps the engine's own (0: none).
+    alike: u32,
 }
 
 fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) -> Result<(), String> {
     let mut passes = held(&PASSES);
     let pass = &mut passes.as_mut().ok_or("no programs of ours")?.energy;
     let [first, second] = e.writes;
-    let words = [e.size[0], e.size[1], e.half.into(), (first.0 != second.0).into(), e.counted.is_some().into()];
+    let words = [e.size[0], e.size[1], e.half.into(), (first.0 != second.0).into(), e.counted.is_some().into(), e.rough.to_bits(), e.alike];
     let buffers = [e.scales, e.frame, e.counted.unwrap_or(e.scales)];
     written(list, [first.0, second.0], || pass.run_with(device, list, &words, &e.reads.map(Some), &e.writes, &buffers, e.size.map(|n| n.div_ceil(16))));
     Ok(())
@@ -635,6 +708,8 @@ impl Recorder {
                 counted,
                 size,
                 half: grid != size,
+                rough: rough(),
+                alike: alike(),
             };
             let mut done = Err("no list to be had".to_owned());
             self.aside_at(&read, &written, |list| done = energy(&r.device, list, &what));

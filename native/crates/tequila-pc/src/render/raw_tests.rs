@@ -21,6 +21,36 @@ fn the_variable_goes_before_the_setting_and_the_other_only_takes_it_back() {
 }
 
 #[test]
+fn how_rough_a_surface_may_be_for_raw_rays() {
+    assert_eq!(rough_from(None), (ROUGH, None));
+    assert_eq!(rough_from(Some(" ")), (ROUGH, None));
+    assert_eq!(rough_from(Some("0.5")), (0.5, None));
+    for all in ["1", "2", " ALL ", "off"] {
+        assert_eq!(rough_from(Some(all)), (1.0, None), "{all}");
+    }
+    for wrong in ["0", "-1", "rough", "NaN"] {
+        let (rough, why) = rough_from(Some(wrong));
+        assert!(rough == ROUGH && why.is_some_and(|why| why.contains("LARP_RR_RAW_ROUGH")), "{wrong}");
+    }
+    // (What it is for lies below it.)
+    assert!(ROUGH > 0.0 && ROUGH < 1.0);
+}
+
+#[test]
+fn how_many_alike_a_pixel_needs_for_raw_rays() {
+    assert_eq!(alike_from(None), (ALIKE, None));
+    assert_eq!(alike_from(Some("30")), (30, None));
+    assert_eq!(alike_from(Some(" 0 ")), (0, None));
+    assert_eq!(alike_from(Some("OFF")), (0, None));
+    for wrong in ["82", "-1", "many"] {
+        let (alike, why) = alike_from(Some(wrong));
+        assert!(alike == ALIKE && why.is_some_and(|why| why.contains("LARP_RR_RAW_ALIKE")), "{wrong}");
+    }
+    // (The edge of a wall keeps its raw rays.)
+    assert!(ALIKE > 0 && ALIKE < 45);
+}
+
+#[test]
 fn every_program_has_its_form_and_one_two() {
     let all = forms();
     assert_eq!(all.len(), 6);
@@ -188,6 +218,8 @@ fn even_light_stays_as_bright_as_the_scales_say() {
                 counted: counted.as_ref().map(va),
                 size,
                 half: grid != size,
+                rough: ROUGH,
+                alike: ALIKE,
             };
             gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
             let got = outputs.each_ref().map(|t| words(&gpu, t, size));
@@ -204,6 +236,91 @@ fn even_light_stays_as_bright_as_the_scales_say() {
                 assert!(if expected == 0 { word & 0x7ff_ffff == 0 } else { close(word, expected) }, "{grid:?} {i}: {word:08x}, not {expected:08x}");
             }
             assert!(if two { got[1] == got[0] } else { got[1].iter().all(|&w| w == UNTOUCHED) });
+        }
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn rough_surfaces_keep_the_engines_own() {
+    let Some(gpu) = Gpu::get() else { return };
+    make_passes(&gpu.device).unwrap();
+    let size = [32, 16];
+    let samples = all_of(&gpu, size, HDR, &LIT.to_le_bytes());
+    // The left half smooth (0.25), the right half rough (0.75).
+    let surface = |i: u32| [0xff, 0x08, 0x80, if i % size[0] < size[0] / 2 { 0x40 } else { 0xc0 }];
+    let surfaces: Vec<[u8; 4]> = (0..size[0] * size[1]).map(surface).collect();
+    let surfaces = tex(&gpu, size, DXGI_FORMAT_R8G8B8A8_UNORM, &surfaces.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    let exposure = all_of(&gpu, [1, 1], DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+    let scales = buffer(&gpu, &[1f32, 1.0].map(f32::to_le_bytes).concat());
+    let mut frame = vec![0u8; 0x1a0];
+    for (at, v) in [(0x190, 1f32), (0x90, 1.0), (0x74, 8.0)] {
+        frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let frame = buffer(&gpu, &frame);
+    let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
+    for (rough, right_kept) in [(ROUGH, true), (0.9, false), (1.0, false)] {
+        let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
+        let what = Energy {
+            reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM), (&exposure, DXGI_FORMAT_R32_FLOAT)],
+            writes: [(&outputs[0], WORDS), (&outputs[1], WORDS)],
+            scales: va(&scales),
+            frame: va(&frame),
+            counted: None,
+            size,
+            half: false,
+            rough,
+            alike: 0,
+        };
+        gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
+        for got in outputs.each_ref().map(|t| words(&gpu, t, size)) {
+            for (i, &word) in got.iter().enumerate() {
+                let right = i as u32 % size[0] >= size[0] / 2;
+                assert_eq!(word == UNTOUCHED, right && right_kept, "{rough} {i}: {word:08x}");
+            }
+        }
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn small_things_keep_the_engines_own() {
+    let Some(gpu) = Gpu::get() else { return };
+    make_passes(&gpu.device).unwrap();
+    let size = [32, 16];
+    let samples = all_of(&gpu, size, HDR, &LIT.to_le_bytes());
+    // Smooth all over; a thin bar of two columns (14 and 15) faces elsewhere than the wall around it.
+    let thin = |i: u32| (14..16).contains(&(i % size[0]));
+    let surface = |i: u32| if thin(i) { [0x80, 0xff, 0x80, 0x40] } else { [0xff, 0x08, 0x80, 0x40] };
+    let surfaces: Vec<[u8; 4]> = (0..size[0] * size[1]).map(surface).collect();
+    let surfaces = tex(&gpu, size, DXGI_FORMAT_R8G8B8A8_UNORM, &surfaces.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    let exposure = all_of(&gpu, [1, 1], DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+    let scales = buffer(&gpu, &[1f32, 1.0].map(f32::to_le_bytes).concat());
+    let mut frame = vec![0u8; 0x1a0];
+    for (at, v) in [(0x190, 1f32), (0x90, 1.0), (0x74, 8.0)] {
+        frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let frame = buffer(&gpu, &frame);
+    let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
+    for (alike, thin_kept) in [(ALIKE, true), (0, false)] {
+        let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
+        let what = Energy {
+            reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM), (&exposure, DXGI_FORMAT_R32_FLOAT)],
+            writes: [(&outputs[0], WORDS), (&outputs[1], WORDS)],
+            scales: va(&scales),
+            frame: va(&frame),
+            counted: None,
+            size,
+            half: false,
+            rough: ROUGH,
+            alike,
+        };
+        gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
+        let got = words(&gpu, &outputs[0], size);
+        for (i, &word) in got.iter().enumerate() {
+            let i = i as u32;
+            // (The wall's pixels right beside the bar have its edge's count, well over the least.)
+            assert_eq!(word == UNTOUCHED, thin(i) && thin_kept, "{alike} {i}: {word:08x}");
         }
     }
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
