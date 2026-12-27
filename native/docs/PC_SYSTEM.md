@@ -152,6 +152,7 @@ These Native changes are enabled by default. Set a switch to `0` before launch t
 | `LARP_PHONE_EXPOSURE` | Keep exposure adaptation running when the phone opens or closes. Other modifiers retain their reset. |
 | `LARP_BUFFER_DEADLINE` | Count the save buffer allowance in unpaused milliseconds. The original 100 frames at 30 FPS allow about 3.33 seconds at any frame rate. |
 | `LARP_BVH_LARGE_POOL` | Use the 1,024-entry moving-object pool on cards with at least 10 GiB of dedicated memory. Smaller cards and unknown capacities keep the original allocation. |
+| `LARP_RT_FAR_OBJECTS` | Take moving objects (cars, people) into the ray-traced reflections from 1 degree of apparent size on, at every ray-tracing structure quality. The original is 2 degrees at Low and 1.5 from Medium to Ultra. |
 | `LARP_LOADING_FPS` | Limit loading and front-end screens to 60 FPS. Use 1 to 1000 to choose a limit or 0 to disable it. Gameplay, the pause menu, benchmarks and scripted runs retain their own pacing. |
 
 ## The trainer
