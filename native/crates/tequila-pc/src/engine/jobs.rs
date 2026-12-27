@@ -92,7 +92,7 @@ struct Look {
     at_once: u32,
 }
 
-const USUAL: Look = Look { micros: 30, at_once: ALL };
+const USUAL: Look = Look { micros: 30, at_once: 4 };
 const ALL: u32 = 64;
 
 /// So many of them can take turns, and each has so long.

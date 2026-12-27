@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use larp_game::hooks::{Hooks, PhaseRing};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
 };
 
 /// The engine numbers its kinds of jobs; there are fewer than so many. And no more than so many wait at once.
@@ -175,9 +175,7 @@ unsafe fn put_first(slots: *mut usize, len: usize, read: usize, chosen: usize) {
 
 /// The calling thread goes before the engine's others from now on. What it was before, if it has to be put back.
 fn raise() -> Option<i32> {
-    static RANK: OnceLock<THREAD_PRIORITY> = OnceLock::new();
-    // (Where there are few processors the driver's own threads need one too.)
-    let rank = *RANK.get_or_init(|| if std::thread::available_parallelism().map_or(1, |n| n.get()) > 12 { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_HIGHEST });
+    let rank = THREAD_PRIORITY_HIGHEST;
     // SAFETY: the calling thread's own.
     unsafe {
         let me = GetCurrentThread();
