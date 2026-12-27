@@ -19,6 +19,9 @@
 //! - `LARP_BG_ECORES`: `0` leaves the work nobody waits for anywhere, `1` moves it even with `LARP_CORES=free`.
 //! - `LARP_JOB_CORES=all`: the engine's workers may use the slower ones too.
 //! - `LARP_DISABLE_ECOQOS=0`: the threads do not each ask for full speed (the program as a whole does, `system::threads`).
+//! - `LARP_P_FIRST=0`: where the faster kind is too few to hold all of the game's threads (Intel's with performance and efficient cores), only those
+//!   that draw had better use it. Else the program's first thread and the renderer's that a frame waits for had better use it too, and each of the
+//!   engine's workers is told one of the faster processors is its own, which Windows goes by as long as it is free. Nothing is held there.
 //! - `LARP_TITLE_PRIORITY_MAX`: how high a thread may stand (`off`: as high as it likes); 1 where there are twelve processors or fewer.
 //!
 //! The engine gives its workers more than its threads that draw, which on the console have processors of their own. Here workers push them aside in the
@@ -303,6 +306,62 @@ fn prefer(thread: HANDLE, mask: usize) {
     }
 }
 
+/// Where the faster processors are too few to hold all of the game's threads: those processors, unless `LARP_P_FIRST=0`. (With an AMD of two halves, or
+/// where they hold all, nothing is to be done.)
+fn faster_first(at: Placement, asked: Option<&str>) -> Option<usize> {
+    if off(asked) || at.bound.is_some() || at.ours.is_some() {
+        return None;
+    }
+    at.recording
+}
+
+fn p_first() -> Option<usize> {
+    static FIRST: OnceLock<Option<usize>> = OnceLock::new();
+    *FIRST.get_or_init(|| {
+        let first = faster_first(placement(), std::env::var("LARP_P_FIRST").ok().as_deref());
+        if first.is_some() {
+            tracing::info!(
+                faster = listed(first),
+                "threads: the faster processors go first for the program's first thread, the renderer's that a frame waits for and the engine's workers (LARP_P_FIRST=0: only for those that draw)"
+            );
+        }
+        first
+    })
+}
+
+/// The `n`th of the processors of `mask`, round and round.
+fn nth(mask: usize, n: usize) -> Option<u32> {
+    let count = mask.count_ones() as usize;
+    (count != 0).then(|| (0..usize::BITS).filter(|b| mask >> b & 1 != 0).nth(n % count)).flatten()
+}
+
+/// One of the faster processors is the thread's own: Windows runs it there whenever that one is free, and elsewhere when it is not.
+fn ideal(thread: HANDLE, mask: usize) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(n) = nth(mask, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+        // SAFETY: a thread of this process, and a processor of its own.
+        unsafe { SetThreadIdealProcessor(thread, n) };
+    }
+}
+
+/// The processors the engine's threads that draw are kept on, or all of its threads are; 0: none in particular. (What may run beside them had better
+/// not take those.)
+pub(crate) fn drawing() -> usize {
+    let at = placement();
+    at.recording.or(at.bound).unwrap_or(0)
+}
+
+/// Where the PC has a slower kind beside the same cache (Intel's with performance and efficient cores): those, for work that runs beside the game at the
+/// lowest priority, such as the driver's compiling. `None`: elsewhere (an AMD's other half is the renderer's or nobody's).
+fn slower_ones(at: Placement) -> Option<usize> {
+    at.behind.filter(|_| at.slower)
+}
+
+/// [`slower_ones`] in this run.
+pub(crate) fn slower() -> Option<usize> {
+    slower_ones(placement())
+}
+
 /// The thread is never slowed down to save power, whatever Windows takes its window for.
 fn full_speed(thread: HANDLE) {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -325,8 +384,17 @@ pub(crate) fn begins(thread: HANDLE, what: Option<usize>) {
         hold(thread, mask);
     } else if let Some(mask) = at.recording.filter(|_| draws(what)).or(at.better) {
         prefer(thread, mask);
+    } else if let Some(mask) = p_first().filter(|_| what == Some(WORKS)) {
+        ideal(thread, mask);
     }
     full_speed(thread);
+}
+
+/// A thread a frame waits for that the engine did not make: it had better run on the faster processors, where they do not hold all of the game's.
+fn waited_for(thread: HANDLE) {
+    if let Some(mask) = p_first() {
+        prefer(thread, mask);
+    }
 }
 
 /// The calling thread is one of the renderer's that a frame waits for.
@@ -338,7 +406,10 @@ pub(crate) fn in_front() {
             hold(me, mask);
             full_speed(me);
         }
-        None => begins(me, None),
+        None => {
+            begins(me, None);
+            waited_for(me);
+        }
     }
 }
 
@@ -371,7 +442,9 @@ pub(crate) fn sounds() {
 /// The calling thread is the program's first one.
 pub(crate) fn first() {
     // SAFETY: the calling thread.
-    begins(unsafe { GetCurrentThread() }, None);
+    let me = unsafe { GetCurrentThread() };
+    begins(me, None);
+    waited_for(me);
 }
 
 // What a thread had before it went [`behind`], while it is there.
@@ -504,6 +577,34 @@ mod tests {
         assert_eq!(wider(at, Some("all")), None);
         // Four slower ones only.
         assert_eq!(placed(&[cores(1, 0, 6, 2), cores(0, 12, 4, 1)], &[(20, 0xFFFF)]).recording, None);
+    }
+
+    #[test]
+    fn the_faster_ones_go_first_where_they_hold_too_few() {
+        // Core Ultra 7 270K Plus: eight fast ones without a second thread among sixteen slower, as Windows numbers them; one cache.
+        let fast = [0, 1, 10, 11, 12, 13, 22, 23];
+        let ultra: Vec<(u8, u64)> = (0..24).map(|n| (u8::from(fast.contains(&n)), 1u64 << n)).collect();
+        let at = select(&ultra, &[(36, 0xFF_FFFF)], 0xFF_FFFF, Mode::Auto);
+        let p = fast.iter().fold(0usize, |all, n| all | 1 << n);
+        assert_eq!((at.bound, at.recording, at.behind), (None, Some(p), Some(0xFF_FFFF & !p)));
+        assert_eq!(faster_first(at, None), Some(p));
+        for no in ["0", " OFF ", "false"] {
+            assert_eq!(faster_first(at, Some(no)), None, "{no}");
+        }
+        // Where the fast ones hold all of the game's threads, or of an AMD of two halves, nothing more.
+        let i12900k = placed(&[cores(1, 0, 8, 2), cores(0, 16, 8, 1)], &[(30, 0xFF_FFFF)]);
+        assert_eq!(faster_first(i12900k, None), None);
+        let amd = placed(&[cores(0, 0, 12, 2)], &[(32, 0xFFF), (32, 0xFF_F000)]);
+        assert_eq!(faster_first(amd, None), None);
+        assert_eq!(faster_first(Placement::default(), None), None);
+        // The driver's compiling goes to the sixteen slower ones, not to two.
+        assert_eq!(slower_ones(at), Some(0xFF_FFFF & !p));
+        assert_eq!(slower_ones(i12900k), Some(0xFF_0000));
+        assert_eq!(slower_ones(amd), None);
+        assert_eq!(slower_ones(Placement::default()), None);
+        // The workers take them in turn.
+        assert_eq!((0..10).map(|n| nth(p, n).unwrap()).collect::<Vec<_>>(), [0, 1, 10, 11, 12, 13, 22, 23, 0, 1]);
+        assert_eq!(nth(0, 3), None);
     }
 
     #[test]

@@ -253,14 +253,21 @@ pub(super) fn behind() -> Duration {
 }
 
 /// Of the processors `allowed` (a bit each) the last core's: the highest two, which Windows numbers side by side for the two hardware threads of one core.
-/// None with fewer than twelve, too few to give a core away.
-fn last_core(allowed: usize) -> Option<usize> {
+/// None with fewer than twelve, too few to give a core away. Those the engine's threads that draw are kept on (`drawing`) are passed over: without a
+/// second thread to a core the highest two are two cores, and on Intel's Core Ultra they are fast ones the engine draws on (22 and 23 of 24), which then
+/// were busy all the time.
+fn last_core(allowed: usize, drawing: usize) -> Option<usize> {
     let highest = |mask: usize| 1usize << (usize::BITS - 1 - mask.leading_zeros());
-    (allowed.count_ones() >= 12).then(|| highest(allowed) | highest(allowed & !highest(allowed)))
+    let free = allowed & !drawing;
+    (allowed.count_ones() >= 12 && free.count_ones() >= 2).then(|| highest(free) | highest(free & !highest(free)))
 }
 
 /// Keeps those threads on the last core (`LARP_DRIVER_THREADS=0`: wherever Windows puts them). They never take a processor the game asks for, but one that
 /// runs on the other half of a core takes a part of what the thread there gets done. `known`: those it was done for already.
+///
+/// Where the PC has slower cores beside the same cache (Intel's with performance and efficient cores) they go to all of those instead: twelve threads
+/// that keep two processors busy for as long as one plays (182 % on a Core Ultra 7 270K Plus, at the lowest priority) then spread over sixteen, and get
+/// through sooner, and no core the game runs on gets any of it.
 ///
 /// From `driver_threads.rs` of LarpSandwich Native by MochaMishu (GPL-3.0-or-later), which measured five of twenty processors busy with it for as long as
 /// somebody played, and frames of 24.3 ms instead of 25.3 with this.
@@ -273,13 +280,13 @@ pub(super) fn aside(known: &mut BTreeSet<u32>) {
         let (mut process, mut system) = (0, 0);
         // SAFETY: a plain question about this process.
         unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) }.ok()?;
-        last_core(process)
+        crate::engine::placement::slower().map(|slow| slow & process).filter(|&slow| slow.count_ones() >= 2).or_else(|| last_core(process, crate::engine::placement::drawing()))
     });
     let Some(core) = core else { return };
     let new: Vec<u32> = larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background") && !known.contains(&t.id())).map(|t| t.id()).collect();
     let kept = new.iter().filter(|&&id| keep_on(id, core)).count();
     if kept > 0 {
-        tracing::info!("PC renderer: {kept} threads the driver compiles with beside the game stay on the last core (processors {core:#x})");
+        tracing::info!("PC renderer: {kept} threads the driver compiles with beside the game stay on processors {core:#x}, of no core the game draws on");
     }
     known.extend(new);
 }
@@ -390,8 +397,15 @@ mod tests {
 
     #[test]
     fn the_last_core_is_the_highest_two_processors_allowed() {
-        let of = [0xffff, 0x0fff, 0xffff_ffff, 0b1011_1111_1111_1111, 0x07ff, 0xff, 0].map(last_core);
+        let of = [0xffff, 0x0fff, 0xffff_ffff, 0b1011_1111_1111_1111, 0x07ff, 0xff, 0].map(|allowed| last_core(allowed, 0));
         assert_eq!(of, [Some(0xc000), Some(0x0c00), Some(0xc000_0000), Some(0b1010_0000_0000_0000), None, None, None]);
+        // Core Ultra 7 270K Plus: the engine draws on 0, 1, 10 to 13, 22 and 23; the driver goes to 20 and 21, two of the slower ones.
+        let p = [0, 1, 10, 11, 12, 13, 22, 23].iter().fold(0usize, |all, n| all | 1 << n);
+        assert_eq!(last_core(0xff_ffff, p), Some(0x30_0000));
+        // A 12900K draws on its fast ones, the first sixteen: the last core is as before.
+        assert_eq!(last_core(0xff_ffff, 0xffff), Some(0xc0_0000));
+        // Nothing beside those that draw.
+        assert_eq!(last_core(0xffff, 0xfffe), None);
     }
 
     #[test]
