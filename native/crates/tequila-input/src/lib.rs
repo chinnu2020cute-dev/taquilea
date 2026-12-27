@@ -19,6 +19,7 @@ mod feel;
 pub mod flight;
 mod frame;
 mod generic;
+mod gin_feel;
 mod haptics;
 pub mod hotkeys;
 pub mod impulse;
@@ -63,6 +64,11 @@ use feedback::Feedback;
 pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_ini, screenshot_keys, screenshot_keys_changed, take_over};
 pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_db as set_haptics_gain_db, set_speaker_gain_db};
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
+// The controller as GIN TONIC AMERICA / VODKA 0.9.2 play it, live from the menus.
+pub use frame::set_background_pads;
+pub use gin_feel::set_boost as set_haptics_boost;
+pub use ps5_trigger::set_trigger_boost;
+pub use touchpad::{set_mode as set_touchpad, set_speed as set_touch_speed};
 pub use xbox_led::set_other_light;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
 

@@ -248,7 +248,7 @@ fn levels(now: u64) -> GamepadVibration {
         test_levels(now)
     } else {
         let (low, high) = GRIP.lock().unwrap_or_else(PoisonError::into_inner).speeds();
-        let heard = frame::is_the_games() && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
+        let heard = frame::is_the_pads() && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
         let scale = crate::feedback::scale();
         let (lt, rt) = if heard { (load(&VEHICLE_LT) * scale, load(&VEHICLE_RT) * scale) } else { (0.0, 0.0) };
         (f32::from(low) / 65535.0, f32::from(high) / 65535.0, lt, rt)

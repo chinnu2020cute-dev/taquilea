@@ -377,7 +377,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         unsafe {
             if pad_haptics_group(base) == Some(group) {
                 let feedback = crate::Feedback::current();
-                if ENABLED.load(Ordering::Acquire) && feedback.enabled() && crate::frame::focused() {
+                if ENABLED.load(Ordering::Acquire) && feedback.enabled() && crate::frame::pads_focused() {
                     take(group, feedback);
                 }
             } else if SPEAKER.load(Ordering::Relaxed)
@@ -1481,6 +1481,15 @@ mod player {
             let mut mixed = vec![0f32; size as usize * channels];
             let mut hum = Hum::default();
             let mut band = Band::new();
+            // GIN TONIC AMERICA / VODKA 0.9.2's chain (`crate::gin_feel`), unless LARP_DS_GIN_FEEL=0.
+            let gin = crate::gin_feel::enabled();
+            let boost = crate::gin_feel::boost();
+            let mut gin_band = crate::gin_feel::Band::new();
+            let (mut rise, mut settle) = (crate::gin_feel::Rise::default(), crate::gin_feel::Rise::default());
+            let mut strength = crate::gin_feel::Strength::new(boost);
+            if gin {
+                tracing::info!(boost, "haptics: GIN TONIC feel (felt engine rumble, limit without clipping, motors in the stream; LARP_HAPTICS_BOOST)");
+            }
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             let mut usb_polls = 0u32;
@@ -1558,7 +1567,9 @@ mod player {
                 };
                 let motors = motors();
                 let humming = motors != (0.0, 0.0);
-                let got = got_haptics.max(got_speaker).max(if humming { want } else { 0 });
+                // GIN: the filter and the limit play out after the last sound.
+                let draining = gin && gin_band.busy([motors.0, motors.1]);
+                let got = got_haptics.max(got_speaker).max(if humming || draining { want } else { 0 });
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
@@ -1571,8 +1582,18 @@ mod player {
                     };
                     frames[got_haptics..got].fill([0.0; 2]);
                     at_strength(&mut frames[..got_haptics], crate::vibration::haptics_scale());
-                    hum.add(&mut frames[..got], motors, 1.0 / gain);
-                    if BAND.load(Ordering::Relaxed) {
+                    if gin {
+                        let boost = crate::gin_feel::boost();
+                        let asked = [motors.0, motors.1];
+                        for frame in &mut frames[..got] {
+                            let x = rise.push(frame.map(|x| x * gain));
+                            *frame = settle.push(strength.push(gin_band.push(x, asked), boost));
+                        }
+                        gain = 1.0;
+                    } else {
+                        hum.add(&mut frames[..got], motors, 1.0 / gain);
+                    }
+                    if !gin && BAND.load(Ordering::Relaxed) {
                         for frame in &mut frames[..got] {
                             *frame = band.push([frame[0] * gain, frame[1] * gain]);
                         }

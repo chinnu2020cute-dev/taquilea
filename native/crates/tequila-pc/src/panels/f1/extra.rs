@@ -274,6 +274,43 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
+    // The controller as GIN TONIC AMERICA / VODKA 0.9.2 play it (tequila_input::gin_feel, touchpad, ps5_trigger, frame).
+    Start {
+        key: "haptics_boost",
+        store: Store::Menu,
+        values: &[
+            ("off", "menu.choice.off"),
+            ("low", "look.boost.low"),
+            ("medium", "look.boost.medium"),
+            ("high", "look.boost.high"),
+            ("max", "look.boost.max"),
+        ],
+        first: Some("LARP_HAPTICS_BOOST"),
+    },
+    Start {
+        key: "ds_trigger_boost",
+        store: Store::Menu,
+        values: &[("0", "10 (PS5)"), ("12", "12"), ("15", "15"), ("18", "18"), ("20", "20 (max)")],
+        first: Some("LARP_DS_TRIGGER_BOOST"),
+    },
+    Start {
+        key: "ds_touchpad",
+        store: Store::Menu,
+        values: &[
+            ("on", "look.touchpad.both"),
+            ("map", "look.touchpad.map"),
+            ("swipes", "look.touchpad.swipes"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TOUCHPAD"),
+    },
+    Start {
+        key: "ds_touch_speed",
+        store: Store::Menu,
+        values: &[("1", "1x"), ("0.5", "0.5x"), ("0.75", "0.75x"), ("1.5", "1.5x"), ("2", "2x"), ("3", "3x")],
+        first: Some("LARP_DS_TOUCH_SPEED"),
+    },
+    Start { key: "pad_background", store: Store::Menu, values: OFF_ON, first: Some("LARP_PAD_BACKGROUND") },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     // Automatic tries Streamline where available. Keep an explicit NGX choice as "tequila" (see share).
     Start {

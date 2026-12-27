@@ -22,6 +22,8 @@ use crate::{Asked, Look, flight, menumouse, mnk, pads, playstation, rumble, stre
 static FOCUSED: AtomicBool = AtomicBool::new(true);
 /// ... and nothing of ours has the input.
 static THE_GAMES: AtomicBool = AtomicBool::new(false);
+/// The pads are the game's: its window is in front, or [`background_pads`] is on; and nothing of ours has the input.
+static THE_PADS: AtomicBool = AtomicBool::new(false);
 /// When the player last did something in the game's window: milliseconds by [`clock`] and one (0: nothing yet).
 static TOUCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +45,42 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) fn focused() -> bool {
     FOCUSED.load(Relaxed)
+}
+
+/// The pads stay the game's while another window is in front (`LARP_PAD_BACKGROUND=1`, off by default; as
+/// GIN TONIC AMERICA / VODKA play): the keyboard and the mouse still count only in the game's window.
+pub(crate) fn background_pads() -> bool {
+    match BACKGROUND.load(Relaxed) {
+        2 => {
+            let on = parse_background(std::env::var("LARP_PAD_BACKGROUND").ok().as_deref());
+            tracing::info!(on, "pads: {} (LARP_PAD_BACKGROUND)", if on { "the game keeps them while another window is in front" } else { "only while the game's window is in front" });
+            BACKGROUND.store(u8::from(on), Relaxed);
+            on
+        }
+        on => on == 1,
+    }
+}
+
+/// 0 off, 1 on, 2 not read yet.
+static BACKGROUND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn parse_background(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// The pads in the background from now on (the menu's row: `1`/`0`).
+pub fn set_background_pads(word: &str) {
+    BACKGROUND.store(u8::from(parse_background(Some(word))), Relaxed);
+}
+
+/// Whether the pads reach the game now: its window is in front or [`background_pads`].
+pub(crate) fn pads_focused() -> bool {
+    focused() || background_pads()
+}
+
+/// Whether this frame's pad input is the game's.
+pub(crate) fn is_the_pads() -> bool {
+    THE_PADS.load(Relaxed)
 }
 
 /// Whether this frame's input is the game's: its window is in front, and nothing of ours has the input.
@@ -272,7 +310,7 @@ pub(crate) fn watch() {
         loop {
             std::thread::sleep(EVERY);
             // (The frame reads for itself what it needs; it is not waited for.)
-            if is_the_games()
+            if is_the_pads()
                 && let Ok(mut reader) = READER.try_lock()
                 && let Some(reader) = reader.as_mut()
             {
@@ -292,6 +330,8 @@ pub(crate) fn next() -> Keys {
     let (out, (made, world)) = (crate::held_out(), crate::progress());
     FOCUSED.store(focused, Relaxed);
     THE_GAMES.store(focused && !out, Relaxed);
+    let pad_focus = focused || background_pads();
+    THE_PADS.store(pad_focus && !out, Relaxed);
 
     let mut guard = lock(&READER);
     let reader = guard.get_or_insert_with(|| Reader::new(None));
@@ -303,9 +343,9 @@ pub(crate) fn next() -> Keys {
     reader.camera(bind, playing);
     reader.pads = pads::read(&mut reader.xbox, &mut reader.connections);
     let now = reader.began.elapsed().as_micros() as u64;
-    let Pads { all, used } = reader.pads(playstation::mode(), focused && !pads::left_out(), now, playstation_pads);
+    let Pads { all, used } = reader.pads(playstation::mode(), pad_focus && !pads::left_out(), now, playstation_pads);
     rumble::route(&reader.motors);
-    let games = focused && !out;
+    let games = pad_focus && !out;
     let used = used.or(reader.used.take().filter(|_| games));
     let all = reader.taps.poll(all, games, now);
     reader.taps.read(all);
@@ -386,6 +426,15 @@ pub(crate) fn show(pad: PadState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_pads_are_opt_in() {
+        assert!(!parse_background(None));
+        assert!(!parse_background(Some("")));
+        assert!(!parse_background(Some("0")));
+        assert!(parse_background(Some("1")));
+        assert!(parse_background(Some(" ON ")));
+    }
     use crate::pad::{B, X};
     use crate::playstation::Mode;
 

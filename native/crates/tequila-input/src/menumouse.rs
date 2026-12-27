@@ -65,6 +65,10 @@ static HOVER_TAKEN: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOOM_WHEEL: AtomicI32 = AtomicI32::new(0);
 static DRAG: Mutex<Option<DragStep>> = Mutex::new(None);
+/// A PlayStation pad's touchpad on the map, since the map last took it: the
+/// pan (normalized to the screen) and the zoom (wheel units). From GIN TONIC
+/// AMERICA / VODKA 0.9.2's `gameinput/menumouse.rs` (GPL-3.0-or-later).
+static TOUCH: Mutex<([f32; 2], i32)> = Mutex::new(([0.0; 2], 0));
 
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -100,9 +104,40 @@ pub fn take_drag() -> Option<DragStep> {
     lock(&DRAG).take()
 }
 
+/// The touchpad moved the map by `pan` (normalized, the way the finger went)
+/// and zoomed it by `zoom` (wheel units). `LARP_DS_TOUCH_INVERT=1`: the finger
+/// pulls the map along instead of moving across it.
+pub(super) fn touch_map(pan: [f32; 2], zoom: i32) {
+    if (pan == [0.0; 2] && zoom == 0) || !pan.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    on_pad_activity();
+    static PULLS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_DS_TOUCH_INVERT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    });
+    let way = if *PULLS { 1.0 } else { -1.0 };
+    let mut touch = lock(&TOUCH);
+    touch.0[0] += pan[0] * way;
+    touch.0[1] += pan[1] * way;
+    touch.1 = touch.1.saturating_add(zoom);
+}
+
+/// The touchpad's drag and zoom since they were last taken.
+pub fn take_touch() -> (Option<DragStep>, i32) {
+    let (pan, zoom) = std::mem::replace(&mut *lock(&TOUCH), ([0.0; 2], 0));
+    let step = (pan != [0.0; 2]).then(|| DragStep {
+        prev_norm: [0.5; 2],
+        cur_norm: [0.5 + pan[0], 0.5 + pan[1]],
+        dx_px: (pan[0] * 1920.0).round() as i32,
+        dy_px: (pan[1] * 1080.0).round() as i32,
+    });
+    (step, zoom)
+}
+
 fn clear_map_inputs() {
     ZOOM_WHEEL.store(0, Ordering::Relaxed);
     *lock(&DRAG) = None;
+    *lock(&TOUCH) = ([0.0; 2], 0);
 }
 
 /// Discard any gesture interrupted by focus loss or a panel of ours.

@@ -225,6 +225,21 @@ fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
 }
 
+/// A row of the menu's own file set from elsewhere (the F10 menu's controller rows), so that the next start
+/// begins with it ([`base::begin`]) and this menu shows it too.
+pub(crate) fn keep_row(key: &str, value: &str) {
+    match STATE.try_lock() {
+        Ok(mut s) => match s.as_mut() {
+            Some(s) => {
+                menu::set_value(s, key, Some(value));
+                tracing::info!("settings       menu: {key} = {value} (kept for the next start)");
+            }
+            None => tracing::info!("settings       menu: {key} not kept, the menu has no file yet"),
+        },
+        Err(_) => tracing::info!("settings       menu: {key} not kept, the menu is busy"),
+    }
+}
+
 /// A file's text, in whatever way an editor wrote it.
 fn read_text(path: &Path) -> std::io::Result<String> {
     let text = base::modules::gameinput::mouse::decode_controls(&std::fs::read(path)?);

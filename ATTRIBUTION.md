@@ -16,6 +16,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Whiskey** (`nerofrizzy`, GPL-3.0-or-later): core v0.4.0 performance, streaming, shader, and submission optimization work, subrender worker expansion, and paired shadow improvements.
 - **NEAT** (`clemthohere/NEAT-Xbox-compatibility-layer`, v0.2.0, GPL-3.0-or-later): opt-in raw sun and lamp shadows for Ray Reconstruction and the RR guide decode fix.
 - **larp-weather-fix** (`sov87`, GPL-3.0-or-later, via larp-more-better): the weather cycle fix.
+- **GIN TONIC AMERICA** (`ardu01/gin-tonic-america`, based on VODKA 0.9.2, GPL-3.0-or-later): the opt-in USB haptics chain for the DualSense (1.3 kHz filter, felt rumble above 200 Hz, look-ahead limit, motor effects in the stream, Haptics Boost), Trigger Boost, map pan and pinch-zoom on the touchpad, and the opt-in background pads; the filter, gain and split come from **Chris346logo**'s `dualsense-ps5-parity` 1.3 (GPL-3.0-or-later).
 - **Beer** (`readmet3xt-lab/Beer-by-Foxhound`), **Darner** (`tyr0nsur/Darner`) and **DarlingLucia** (GPL-3.0-or-later): smaller fixes adapted in earlier releases.
 
 ## Libraries & Community Contributions
