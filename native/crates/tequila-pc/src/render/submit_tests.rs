@@ -245,6 +245,7 @@ fn a_missing_tail_needs_a_wait_before_an_independent_list() {
     let textures = Textures::new(&b.gpu.device).unwrap();
     let shape = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 1, format: 53, samples: 1, flags: DEPTH | UNORDERED };
     let tex = Arc::new(textures.make(shape).unwrap());
+    textures.twinned(0, &tex);
     let mut first = b.s.open(false).unwrap();
     let mut t = Tracker::default();
     t.state(&tex, Range::whole(&tex), true, true);
