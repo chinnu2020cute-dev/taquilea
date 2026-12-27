@@ -34,7 +34,7 @@ mod threads;
 mod title;
 pub(crate) mod trim;
 mod user;
-mod warm;
+pub(crate) mod warm;
 pub(crate) mod window;
 
 use std::ffi::{CStr, c_char};

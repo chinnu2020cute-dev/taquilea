@@ -83,12 +83,13 @@ fn mib(gib: Option<u64>) -> usize {
     match gib {
         Some(48..) => 768,
         Some(24..) => 256,
-        Some(15..) => 192,
+        Some(17..) => 192,
+        Some(12..) => 64,
         _ => 0,
     }
 }
 
-fn gib() -> Option<u64> {
+pub(crate) fn gib() -> Option<u64> {
     let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: a place of the right size.
     (unsafe { GlobalMemoryStatusEx(&mut all) } != 0).then_some(all.ullTotalPhys >> 30)
@@ -171,7 +172,7 @@ mod tests {
 
     #[test]
     fn as_much_as_the_pc_has_room_for() {
-        assert_eq!([None, Some(8), Some(15), Some(23), Some(31), Some(47), Some(63)].map(mib), [0, 0, 192, 192, 256, 256, 768]);
+        assert_eq!([None, Some(8), Some(15), Some(23), Some(31), Some(47), Some(63)].map(mib), [0, 0, 64, 192, 256, 256, 768]);
         assert!(!Warm::new(0).takes(LEAST), "switched off");
         let warm = Warm::new(PARTS << 20);
         assert!(warm.takes(1 << 20) && !warm.takes((1 << 20) + 1) && !warm.takes(LEAST - 1));

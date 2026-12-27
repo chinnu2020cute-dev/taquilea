@@ -180,7 +180,8 @@ pub(crate) fn begins(base: usize, bytes: usize) {
         }
         // (Only this one does something without being asked.)
         if row.key == "ram_trim" {
-            set(row.key, values[0]);
+            let default = if crate::system::warm::gib().is_some_and(|g| g <= 16) { "soft" } else { values[0] };
+            set(row.key, default);
         }
     }
 }
