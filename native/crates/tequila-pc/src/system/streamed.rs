@@ -21,6 +21,8 @@ const LARGE: u64 = 61_442;
 const ORDERS: usize = 21;
 /// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it.
 const KEPT: usize = 256 << 20;
+const KEPT_TIGHT: usize = 64 << 20;
+static TOTAL_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 /// How often in a row a list may be refused before the thread that asks waits for something to come back, and how long it does. (It asks again at
 /// once, and those who would give something back have to get their turn.)
 const PATIENCE: u32 = 16;
@@ -288,11 +290,16 @@ struct Counts {
 impl Pool {
     fn new(at: usize, bytes: usize, figures: Figures, awaited: fn(usize, usize) -> bool) -> Pool {
         let pages = (bytes / PAGE) as u32;
+        let kept_bytes = if ASKED.get().is_some_and(|a| a.card != 0 && a.card < crate::render::limit::SHARE_UNDER) {
+            KEPT_TIGHT
+        } else {
+            KEPT
+        };
         Pool {
             at,
             pages,
             free: Free::new(pages),
-            kept: Kept::new(pages, (KEPT / PAGE) as u32),
+            kept: Kept::new(pages, (kept_bytes / PAGE) as u32),
             blocks: BTreeMap::new(),
             shared: BTreeMap::new(),
             room: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
@@ -320,6 +327,7 @@ impl Pool {
             self.figures.starved.store(1, Relaxed);
             super::pool_size::refused();
             self.counts.over_budget += 1;
+            TOTAL_OVER_BUDGET.fetch_add(1, Relaxed);
         }
         yes
     }
@@ -610,6 +618,20 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
 pub(super) fn larger_than(bytes: u64) -> bool {
     // SAFETY: a figure of the engine's, which it reads and writes word by word too.
     super::base() != 0 && unsafe { AtomicU64::from_ptr((super::base() + place::BUDGET) as *mut u64) }.load(Relaxed) > bytes
+}
+
+/// Lock-free / non-blocking snapshot `[used, budget, over_budget_refusals]` for per-frame VRAM pressure.
+pub(super) fn pressure_sample() -> Option<[u64; 3]> {
+    let base = super::base();
+    if base == 0 || POOL.get().is_none() {
+        return None;
+    }
+    // SAFETY: engine variables initialized once by `begin` before `POOL` is set.
+    unsafe {
+        let used = AtomicU64::from_ptr((base + place::USED) as *mut u64).load(Relaxed);
+        let budget = AtomicU64::from_ptr((base + place::BUDGET) as *mut u64).load(Relaxed);
+        Some([used, budget, TOTAL_OVER_BUDGET.load(Relaxed)])
+    }
 }
 
 /// A frame is over. (If somebody is at the pool just now, the next one is early enough.)

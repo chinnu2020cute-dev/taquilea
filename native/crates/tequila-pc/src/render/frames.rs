@@ -18,6 +18,7 @@ const SAID: Duration = Duration::from_secs(5);
 static MOST: AtomicU32 = AtomicU32::new(0);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
+static IN_WORLD_FRAME: AtomicBool = AtomicBool::new(false);
 
 /// At most so many frames a second from here on; none: as many as the engine likes.
 pub fn limit(most: Option<u32>) {
@@ -122,6 +123,11 @@ pub fn world_drawn() -> bool {
     IN_THE_WORLD.load(Relaxed)
 }
 
+/// Whether the most recently completed frame had enough draws to be active world rendering (not a pause menu or cutscene).
+pub(super) fn in_world_now() -> bool {
+    IN_WORLD_FRAME.load(Relaxed)
+}
+
 static WORLD_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// ... and since when.
@@ -140,7 +146,9 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
     let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
-    if of_it >= WORLD {
+    let world_now = of_it >= WORLD;
+    IN_WORLD_FRAME.store(world_now, Relaxed);
+    if world_now {
         IN_THE_WORLD.store(true, Relaxed);
         WORLD_SINCE.get_or_init(|| {
             let now = Instant::now();
@@ -314,8 +322,7 @@ pub(super) fn shown() {
         SHOWN.one(took);
         if world_drawn() {
             super::sides::shown(took, usual);
-        }
-        if world_drawn() {
+            super::pressure::presented(took.as_micros().min(u128::from(u32::MAX)) as u32);
             crate::engine::jobs::frame(took);
         }
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn());
@@ -336,6 +343,14 @@ pub(super) fn shown() {
         }
         slow.iter().for_each(|long| tracing::info!("{long}"));
         times_out(past.frames as usize);
+        let secs = past.gone.as_secs_f64();
+        if secs > 0.0 && past.frames > 0 {
+            crate::engine::draw_distance::observe_rate(
+                f64::from(past.frames) / secs,
+                past.draws as f64 / f64::from(past.frames),
+                most().unwrap_or(0),
+            );
+        }
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
     }

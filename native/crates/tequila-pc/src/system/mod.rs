@@ -214,6 +214,11 @@ pub(crate) fn pool_frame() {
     streamed::frame();
 }
 
+/// Current `[used, budget, over_budget_refusals]` of the streamed pool, for VRAM pressure sampling.
+pub(crate) fn streamed_pressure_sample() -> Option<[u64; 3]> {
+    streamed::pressure_sample()
+}
+
 /// How much of the world the game should aim for with a card of `bytes`, of which Windows gives it `given` (0: it does not say): with 10 GiB and more what
 /// it aims for by itself; with less than 7 a third; between them three fifths, but no more than 4,000 MiB, no less than 2,880 or half of what is given,
 /// and never above two thirds of that. `wine`: a card of NVIDIA's under Wine, whose driver there ends the game when it maps too much: a third of any,

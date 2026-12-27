@@ -65,15 +65,45 @@ pub(crate) const GRANULE: u64 = 64 << 10;
 const PER: u64 = STEP / GRANULE;
 /// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
 /// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
+/// Tight-VRAM (< 10 GiB) cards use 1 MiB (16 granules) so a single surviving granule cannot pin 4 MiB of dedicated VRAM.
 const HEAP: u64 = 4 << 20;
+const HEAP_TIGHT: u64 = 1 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
+const KEPT_TIGHT: u64 = 90;
+const KEPT_SHORT: u64 = 15;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
+const LOW_TIGHT: usize = (8 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = 12;
+const SPARE_TIGHT: usize = 8;
 /// The first buffers use about 892 MiB here, over 400 MiB in one frame. Count heaps already taken towards that, too.
 const FIRST_HEAPS: u64 = (832 << 20) / HEAP;
+
+fn dealt_heap_bytes() -> u64 {
+    if super::limit::is_tight(0) { HEAP_TIGHT } else { HEAP }
+}
+
+fn low_granules() -> usize {
+    if card::short() || card::over_target() {
+        0
+    } else if super::limit::is_tight(0) {
+        LOW_TIGHT
+    } else {
+        LOW
+    }
+}
+
+fn spare_policy() -> (usize, u64) {
+    if card::short() || card::over_target() {
+        (0, KEPT_SHORT)
+    } else if super::limit::is_tight(0) {
+        (SPARE_TIGHT, KEPT_TIGHT)
+    } else {
+        (SPARE, KEPT)
+    }
+}
 
 fn first_heaps(made: u64, frame: u64, world: bool, short: bool) -> bool {
     made < FIRST_HEAPS && frame < 150 && !world && !short
@@ -111,6 +141,7 @@ struct Heap {
     /// Kept: its mapping is where the processor writes.
     _whole: ID3D12Resource,
     cpu: usize,
+    bytes: u64,
     /// Whether the heap is local, including the result of any NVAPI fallback.
     local: bool,
 }
@@ -119,8 +150,12 @@ struct Heap {
 struct Tiles {
     /// (Gone when nothing was in it for a while.)
     heap: Option<Heap>,
+    bytes: u64,
+    cap: u32,
     /// How many of its tiles are dealt out.
     used: u32,
+    /// Bitmask of free tiles (`0..cap`) in this heap.
+    free_bits: u64,
     /// For each tile the places in the windows it was mapped to; some show another one by now. None for a heap that is somebody's as a whole:
     /// that stays for good.
     shows: Vec<Vec<Place>>,
@@ -128,10 +163,14 @@ struct Tiles {
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: Vec::new() }
+        let bytes = heap.bytes;
+        Tiles { heap: Some(heap), bytes, cap: 0, used: 0, free_bits: 0, shows: Vec::new() }
     }
     fn dealt(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
+        let bytes = heap.bytes;
+        let cap = (bytes / GRANULE) as u32;
+        let free_bits = if cap >= 64 { u64::MAX } else { (1u64 << cap) - 1 };
+        Tiles { heap: Some(heap), bytes, cap, used: 0, free_bits, shows: vec![Vec::new(); cap as usize] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -182,8 +221,10 @@ struct Backing {
     gone: VecDeque<(u64, Heap)>,
     /// What each place in the windows shows that was ever mapped: heap and tile.
     shown: HashMap<Place, (u32, u32)>,
-    /// Tiles with nothing in them: heap and number.
-    free: BTreeSet<(u32, u32)>,
+    /// Non-full dealt heaps indexed by `used` tile count (`0..64`), for O(1) fullest-fit packing.
+    by_used: [BTreeSet<u32>; 64],
+    /// Total free tiles across all dealt heaps.
+    free_tiles: usize,
     /// Where each granule's memory lies.
     places: HashMap<u64, (u32, u32)>,
     /// How many hold each granule that somebody holds.
@@ -446,6 +487,39 @@ impl Second {
     }
 }
 
+impl Backing {
+    /// Picks a free tile from the fullest partially-used heap first (`LARP_CITY_BEST_GAP`),
+    /// falling back to an empty heap (`used == 0`) only when all active heaps are full.
+    fn take_tile(&mut self) -> Option<(u32, u32)> {
+        let bucket = (1..64).rev().find(|&u| !self.by_used[u].is_empty()).unwrap_or(0);
+        let n = self.by_used[bucket].pop_first()?;
+        let h = &mut self.heaps[n as usize];
+        let t = h.free_bits.trailing_zeros();
+        debug_assert!(t < h.cap);
+        h.free_bits &= !(1u64 << t);
+        h.used += 1;
+        self.free_tiles -= 1;
+        if h.free_bits != 0 {
+            self.by_used[h.used as usize].insert(n);
+        }
+        Some((n, t))
+    }
+
+    /// Returns a tile to its heap; `true` when the heap just became completely empty.
+    fn give_tile(&mut self, (n, t): (u32, u32)) -> bool {
+        let h = &mut self.heaps[n as usize];
+        if h.free_bits != 0 {
+            self.by_used[h.used as usize].remove(&n);
+        }
+        debug_assert_eq!(h.free_bits & (1u64 << t), 0);
+        h.free_bits |= 1u64 << t;
+        h.used -= 1;
+        self.free_tiles += 1;
+        self.by_used[h.used as usize].insert(n);
+        h.used == 0
+    }
+}
+
 impl Space {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Space, String> {
         if !cvv::has(device) {
@@ -464,7 +538,8 @@ impl Space {
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
                 shown: HashMap::new(),
-                free: BTreeSet::new(),
+                by_used: std::array::from_fn(|_| BTreeSet::new()),
+                free_tiles: 0,
                 places: HashMap::new(),
                 held: HashMap::new(),
                 meant: HashMap::new(),
@@ -1069,15 +1144,12 @@ impl Space {
             if !b.held.contains_key(&g)
                 && let Some(tile) = b.places.remove(&g)
             {
-                let heap = &mut b.heaps[tile.0 as usize];
-                heap.used -= 1;
-                if heap.used == 0 {
+                if b.give_tile(tile) {
                     b.empty.push_back((now, tile.0, Instant::now()));
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, 0);
                 self.set_also_before(g, false);
-                b.free.insert(tile);
                 if let Some(second) = &mut b.second {
                     if let Some(p) = self.part(g / PER) {
                         p.second[(g % PER) as usize].store(0, Release);
@@ -1090,7 +1162,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free_tiles < low_granules() || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1121,12 +1193,13 @@ impl Space {
         let began = Instant::now();
         let mut ahead = 0;
         let c = &self.counts;
+        let chunk = dealt_heap_bytes();
         while first_heaps(c.ahead.load(Relaxed) + c.at_once.load(Relaxed), self.frames(), super::frames::world_drawn(), card::short()) {
             // Check the player's limit as well as the current budget every 64 MiB. Leave small or busy cards to the ordinary worker.
             if ahead % 16 == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
                 break;
             }
-            let Ok(heap) = self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) else { break };
+            let Ok(heap) = self.heap_of(chunk, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) else { break };
             let mut b = self.lock();
             let n = Self::deal(&mut b, heap);
             // A heap the engine never touches must still go back by the ordinary rules.
@@ -1142,7 +1215,7 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b), b.free_tiles < low_granules());
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1154,7 +1227,7 @@ impl Space {
         };
         self.let_heaps_go(gone);
         if more {
-            let heap = self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
+            let heap = self.heap_of(dealt_heap_bytes(), UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
             self.counts.ahead.fetch_add(1, Relaxed);
             Self::deal(&mut self.lock(), heap);
         }
@@ -1172,30 +1245,37 @@ impl Space {
     }
 
     fn let_heaps_go(&self, gone: Vec<Heap>) {
-        let local = gone.iter().filter(|heap| heap.local).count() as u64;
-        if local != 0 {
-            self.counts.local.fetch_sub(HEAP * local, Relaxed);
+        let local_bytes: u64 = gone.iter().filter(|heap| heap.local).map(|heap| heap.bytes).sum();
+        let total_bytes: u64 = gone.iter().map(|heap| heap.bytes).sum();
+        if local_bytes != 0 {
+            self.counts.local.fetch_sub(local_bytes, Relaxed);
         }
-        self.counts.heaps.fetch_sub(HEAP * gone.len() as u64, Relaxed);
+        if total_bytes != 0 {
+            self.counts.heaps.fetch_sub(total_bytes, Relaxed);
+        }
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
     }
 
     /// The granules of a heap are there for whoever needs some.
     fn deal(b: &mut Backing, heap: Heap) -> u32 {
         let n = b.vacant.pop_first().unwrap_or(b.heaps.len() as u32);
+        let tiles = Tiles::dealt(heap);
+        let cap = tiles.cap;
         match b.heaps.get_mut(n as usize) {
-            Some(t) => *t = Tiles::dealt(heap),
-            None => b.heaps.push(Tiles::dealt(heap)),
+            Some(t) => *t = tiles,
+            None => b.heaps.push(tiles),
         }
-        b.free.extend((0..(HEAP / GRANULE) as u32).map(|t| (n, t)));
+        b.by_used[0].insert(n);
+        b.free_tiles += cap as usize;
         n
     }
 
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
     fn heaps_go(&self, b: &mut Backing, now: u64) {
+        let (spare, kept) = spare_policy();
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         while let Some(&(since, n, at)) = b.empty.front()
-            && (since + KEPT <= now || card::is_done_with(at))
+            && (since + kept <= now || card::is_done_with(at))
         {
             b.empty.pop_front();
             let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
@@ -1203,7 +1283,7 @@ impl Space {
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
+            if b.heaps.iter().filter(|t| idle(t)).count() <= spare {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1220,9 +1300,11 @@ impl Space {
     fn nothing_leads_to(&self, b: &mut Backing, n: u32) -> Option<Heap> {
         let tiles = &mut b.heaps[n as usize];
         let heap = tiles.heap.take()?;
+        b.by_used[0].remove(&n);
+        b.free_tiles = b.free_tiles.saturating_sub(tiles.cap as usize);
+        tiles.free_bits = 0;
         let mut places: Vec<Place> = Vec::new();
         for (t, shows) in std::mem::take(&mut tiles.shows).into_iter().enumerate() {
-            b.free.remove(&(n, t as u32));
             places.extend(shows.into_iter().filter(|p| b.shown.get(p) == Some(&(n, t as u32)) && b.shown.remove(p).is_some()));
         }
         b.vacant.insert(n);
@@ -1256,15 +1338,14 @@ impl Space {
             if self.granule(g) == 0 {
                 // (A mapping that failed half way left a place without a window: it is used now.)
                 if !b.places.contains_key(&g) {
-                    if b.free.is_empty() {
+                    if b.free_tiles == 0 {
                         let hurry = std::time::Instant::now();
-                        Self::deal(b, self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?);
+                        Self::deal(b, self.heap_of(dealt_heap_bytes(), UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?);
                         self.counts.at_once.fetch_add(1, Relaxed);
                         slow::spent(On::Heaps, hurry.elapsed());
                     }
-                    // (The first ones first: the heaps behind them run empty.)
-                    let tile = b.free.pop_first().ok_or("no tile")?;
-                    b.heaps[tile.0 as usize].used += 1;
+                    // (Fullest partially-used heap first so sparse ones drain empty.)
+                    let tile = b.take_tile().ok_or("no tile")?;
                     b.places.insert(g, tile);
                 }
                 runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
@@ -1285,7 +1366,7 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if b.free_tiles < low_granules() && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -1548,7 +1629,7 @@ impl Space {
             if local {
                 self.counts.local.fetch_add(bytes, Relaxed);
             }
-            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, local })
+            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, bytes, local })
         }
     }
 
@@ -1632,7 +1713,7 @@ impl Space {
             let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
             let heaps = of.fold((0, 0, 0), |(n, empty, half), t| {
                 let used = u64::from(t.used) * GRANULE;
-                (n + (HEAP >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < HEAP / 2))
+                (n + (t.bytes >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < t.bytes / 2))
             });
             (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
         };

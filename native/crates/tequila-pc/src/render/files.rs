@@ -1229,7 +1229,7 @@ impl Files {
         if let Some((budget, used)) = budget {
             crate::system::pool_size::card(used.saturating_sub(spare + kept), budget.saturating_sub(RESERVE));
         }
-        let most = kept_most(budget, spare, kept, beside, kept_asked());
+        let most = super::pressure::kept_cap(kept_most(budget, spare, kept, beside, kept_asked()), budget);
         let gone = books.store.trim(most);
         self.counts.trimmed.fetch_add(gone, Relaxed);
     }

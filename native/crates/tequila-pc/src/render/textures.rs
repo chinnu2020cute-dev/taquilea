@@ -220,13 +220,22 @@ pub(crate) struct Tex {
     pub(crate) flags: u32,
     pub(crate) planes: u32,
     /// The card has no depth texture that shaders write. They write these of the same texels, one for each plane, which lie at home as well;
-    /// the copies there and back are made where the engine says who comes next (`layouts.rs`).
-    pub(crate) twins: [Option<ID3D12Resource>; 2],
+    /// made lazily on first unordered view or write transition, and copied there and back where the engine says who comes next (`layouts.rs`).
+    device: ID3D12Device10,
+    counts: Arc<Counts>,
+    can_twin: bool,
+    twin_init: Mutex<()>,
+    pub(crate) twins: [OnceLock<ID3D12Resource>; 2],
     /// Memory of the card behind all of that.
-    pub(crate) bytes: u64,
+    bytes: AtomicU64,
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    /// Title address of the texture object, and whether it lies in the console alias pool (`system::memory::in_pool`).
+    pub(crate) address: u64,
+    pub(crate) in_alias_pool: AtomicBool,
+    /// Last world-play frame in which this texture was looked up or bound.
+    pub(crate) last_used: AtomicU64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -244,18 +253,130 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    #[inline]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn has_twins(&self) -> bool {
+        self.twins[0].get().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn twin_ptrs(&self) -> [usize; 2] {
+        self.twins.each_ref().map(|t| t.get().map_or(0, |r| r.as_raw() as usize))
+    }
+
+    /// Materializes the UAV shadow plane twin(s) for a depth texture on first actual UAV view or write transition.
+    pub(crate) fn ensure_twins(&self) -> bool {
+        if !self.can_twin {
+            return false;
+        }
+        let ready = || self.twins[0].get().is_some() && (self.planes < 2 || self.twins[1].get().is_some());
+        if ready() {
+            return true;
+        }
+        let _guard = self.twin_init.lock().unwrap_or_else(|e| e.into_inner());
+        if ready() {
+            return true;
+        }
+        let desc = |format: u32| D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION(self.title.dimension as i32),
+            Width: self.title.width,
+            Height: self.title.height,
+            DepthOrArraySize: self.title.depth.max(1) as u16,
+            MipLevels: self.title.mips as u16,
+            Format: DXGI_FORMAT(format as i32),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: self.title.samples, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAGS(UNORDERED as i32),
+            ..Default::default()
+        };
+        let mut added = 0u64;
+        let mut first_made = false;
+        for plane in 0..self.planes.min(2) as usize {
+            if self.twins[plane].get().is_some() {
+                continue;
+            }
+            let format = family(twin_format(self.format, plane as u32));
+            let d = desc(format);
+            let made = card::again(
+                || -> windows::core::Result<Option<ID3D12Resource>> {
+                    let mut r: Option<ID3D12Resource> = None;
+                    // SAFETY: a plain creation of a depth UAV shadow twin.
+                    unsafe {
+                        self.device.CreateCommittedResource3(
+                            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &d,
+                            D3D12_BARRIER_LAYOUT_COMMON,
+                            None,
+                            None,
+                            None,
+                            &mut r,
+                        )?;
+                    }
+                    Ok(r)
+                },
+                super::files_card::empties,
+            );
+            match made {
+                Ok(Some(r)) => {
+                    if super::crash::watched() {
+                        let name = HSTRING::from(format!(
+                            "picture {} twin {plane}, {}x{}x{} format {format}",
+                            self.id, self.title.width, self.title.height, self.title.depth
+                        ));
+                        // SAFETY: a texture just made; the name is copied.
+                        let _ = unsafe { r.SetName(&name) };
+                    }
+                    // SAFETY: a plain query of a live texture's description.
+                    let size = unsafe { self.device.GetResourceAllocationInfo2(0, 1, &d, None) }.SizeInBytes;
+                    if self.twins[plane].set(r).is_ok() {
+                        added += size;
+                        first_made = true;
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!("PC renderer: {:?} twin plane {plane}: nothing came back", self.title);
+                    return false;
+                }
+                Err(e) => {
+                    tracing::warn!("PC renderer: {:?} twin plane {plane}: {e}", self.title);
+                    return false;
+                }
+            }
+        }
+        if added != 0 {
+            self.bytes.fetch_add(added, Relaxed);
+            self.counts.bytes.fetch_add(added, Relaxed);
+        }
+        if first_made {
+            self.counts.twins.fetch_add(1, Relaxed);
+        }
+        ready()
+    }
+
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
     }
 
     /// Shaders may write it.
     pub(crate) fn written(&self) -> bool {
-        self.flags & UNORDERED != 0 || self.twins[0].is_some()
+        self.flags & UNORDERED != 0 || self.can_twin
     }
 
     /// The texture a view for shaders is of, whose plane is `plane`.
     pub(crate) fn viewed(&self, unordered: bool, plane: u32) -> &ID3D12Resource {
-        self.twins.get(plane as usize).and_then(Option::as_ref).filter(|_| unordered).unwrap_or(&self.resource)
+        if unordered
+            && self.can_twin
+            && self.ensure_twins()
+            && let Some(twin) = self.twins.get(plane as usize).and_then(OnceLock::get)
+        {
+            return twin;
+        }
+        &self.resource
     }
 
     /// Whether it is what the title's description asks for. (The number of levels may be given as "all".)
@@ -266,7 +387,7 @@ impl Tex {
     /// The format a view asks for, as the card can show it of this texture; `None`: it cannot.
     pub(super) fn view_format(&self, asked: u32, unordered: bool, plane: u32) -> Option<u32> {
         let mut f = pc_format(asked);
-        if unordered && self.twins[0].is_some() {
+        if unordered && self.can_twin {
             // (Its depth format, or none: the plain numbers. 16-bit depth beside a stencil is 32-bit here, the same number.)
             let plain = twin_format(self.format, plane);
             let own = f == 0 || f == self.format || matches!(f, 20..=22 | 40 | 55) || (self.format, plane, f) == (19, 0, 56);
@@ -492,8 +613,16 @@ struct Cards {
 struct Gone {
     frame: u64,
     held: bool,
+    bytes: u64,
     tex: Arc<Tex>,
 }
+
+/// Lock-free ring size for tracking ready-table touches by `Tex::id`.
+const USED_RING: usize = 4096;
+/// Minimum world-play frames an alias-pool render target rests before cold reclamation (~8 s at 30 fps).
+pub(super) const COLD_REST_FRAMES: u64 = 240;
+/// Smaller alias-pool targets are not worth reclaiming individually.
+pub(super) const COLD_MIN_BYTES: u64 = 1 << 20;
 
 /// Takes the textures with these numbers out of every view when no list is begun that the card is not through with. An error: it did not come to
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
@@ -503,8 +632,9 @@ type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
 pub(crate) struct Textures {
     cards: Cards,
     by_object: RwLock<Map<usize, Arc<Tex>>>,
-    /// Objects of textures the card writes, by the address of their memory: the last that was made there.
+    /// Objects of textures the card writes, by the address of their memory: the last that was made there, and the reverse map.
     targets: RwLock<Map<u64, usize>>,
+    address_of: RwLock<Map<usize, u64>>,
     /// Objects of textures that are only copied into, by the address of their memory or their handle.
     copied: RwLock<Map<u64, usize>>,
     next: AtomicU32,
@@ -514,7 +644,7 @@ pub(crate) struct Textures {
     late: Mutex<Vec<(Arc<Tex>, bool, u32)>>,
     /// Of how many the log heard ([`TOLD`]).
     told: AtomicU32,
-    pub(crate) counts: Counts,
+    pub(crate) counts: Arc<Counts>,
     /// The last few creations that failed, for the report.
     failed: Mutex<Vec<String>>,
     /// Released or made anew: lists in flight may still use them. The bytes of those that are not held, and with how many they do not wait for the
@@ -526,6 +656,12 @@ pub(crate) struct Textures {
     /// The frame in which it did not come to that. (Held by whoever makes room.)
     in_vain: Mutex<Option<u64>>,
     frame: AtomicU64,
+    /// Monotonic counter of rendered world frames (does not advance in pause menus or loading screens).
+    play_frame: AtomicU64,
+    /// Lock-free table of `play_frame` stamps indexed by `tex.id % USED_RING` for ready-table borrows.
+    used_by_id: Box<[AtomicU64]>,
+    /// Per-object `(currently_evicted, return_count)` for exponential backoff on cold alias-pool targets.
+    cold_returns: Mutex<Map<usize, (bool, u32)>>,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
@@ -539,6 +675,9 @@ pub(crate) struct Counts {
     pub(crate) failed: AtomicU64,
     pub(crate) released: AtomicU64,
     pub(crate) twins: AtomicU64,
+    pub(crate) cold_evicted: AtomicU64,
+    pub(crate) cold_evicted_bytes: AtomicU64,
+    pub(crate) cold_returned: AtomicU64,
     /// Textures of the files' kind the game copied into.
     pub(crate) taken_over: AtomicU64,
     pub(crate) bytes: AtomicU64,
@@ -572,12 +711,13 @@ impl Textures {
             cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
             by_object: RwLock::default(),
             targets: RwLock::default(),
+            address_of: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
             wrote: Mutex::default(),
             late: Mutex::default(),
             told: AtomicU32::new(0),
-            counts: Counts::default(),
+            counts: Arc::new(Counts::default()),
             failed: Mutex::new(Vec::new()),
             gone: Mutex::new(VecDeque::new()),
             waiting: AtomicU64::new(0),
@@ -585,6 +725,9 @@ impl Textures {
             room: OnceLock::new(),
             in_vain: Mutex::default(),
             frame: AtomicU64::new(0),
+            play_frame: AtomicU64::new(1),
+            used_by_id: (0..USED_RING).map(|_| AtomicU64::new(0)).collect(),
+            cold_returns: Mutex::default(),
             born: OnceLock::new(),
             left: OnceLock::new(),
         })
@@ -682,18 +825,10 @@ impl Textures {
         };
         // SAFETY: a plain query of a live texture's description.
         let bytes = |format: u32, flags: u32| unsafe { self.cards.device.GetResourceAllocationInfo2(0, 1, &desc(format, flags), None) }.SizeInBytes;
-        let mut all = bytes(used, flags);
+        let all = bytes(used, flags);
         let planes = if matches!(used, 19 | 44) { 2 } else { 1 };
-        // (24-bit depth is copied to and from nothing else; the console has none.)
-        let mut twins = [None, None];
-        if title.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED && matches!(used, 19 | 39 | 53) && title.samples == 1 {
-            for (plane, twin) in twins.iter_mut().enumerate().take(planes as usize) {
-                let format = family(twin_format(used, plane as u32));
-                *twin = create(format, UNORDERED, &[]).map_err(|e| format!("{title:?}, the one shaders write: {e}"))?;
-                all += bytes(format, UNORDERED);
-            }
-            self.counts.twins.fetch_add(1, Relaxed);
-        }
+        // (24-bit depth is copied to and from nothing else; the console has none. Shadow UAV plane twins are created lazily on first UAV view/write.)
+        let can_twin = title.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED && matches!(used, 19 | 39 | 53) && title.samples == 1;
         // (All levels: the title may leave their number to the API.)
         // SAFETY: as above.
         let mips = unsafe { resource.GetDesc() }.MipLevels.into();
@@ -702,12 +837,29 @@ impl Textures {
         super::listing::made(id, title.width, title.height, format);
         if super::crash::watched() {
             let name = HSTRING::from(format!("picture {id}, {}x{}x{} format {format}", title.width, title.height, title.depth));
-            for r in [Some(&resource), twins[0].as_ref(), twins[1].as_ref()].into_iter().flatten() {
-                // SAFETY: a texture just made; the name is copied.
-                let _ = unsafe { r.SetName(&name) };
-            }
+            // SAFETY: a texture just made; the name is copied.
+            let _ = unsafe { resource.SetName(&name) };
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0 })
+        Ok(Tex {
+            resource,
+            id,
+            title: Shape { mips, ..title },
+            format: used,
+            casts,
+            flags,
+            planes,
+            device: self.cards.device.clone(),
+            counts: self.counts.clone(),
+            can_twin,
+            twin_init: Mutex::new(()),
+            twins: [OnceLock::new(), OnceLock::new()],
+            bytes: AtomicU64::new(all),
+            in_place: None,
+            laid: 0,
+            address: 0,
+            in_alias_pool: AtomicBool::new(false),
+            last_used: AtomicU64::new(self.play_frame.load(Relaxed)),
+        })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -760,7 +912,8 @@ impl Textures {
         let shape = Shape::of(words);
         let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
         let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
-        if known.is_some() {
+        if let Some(t) = &known {
+            t.last_used.store(self.play_frame.load(Relaxed), Relaxed);
             return known;
         }
         let began = Instant::now();
@@ -772,6 +925,10 @@ impl Textures {
         }
         match made {
             Ok(mut t) => {
+                let address = self.address_of.read().unwrap_or_else(|e| e.into_inner()).get(&object).copied().unwrap_or(0);
+                let in_pool = address != 0 && !super::files::is_handle(address) && crate::system::memory::in_pool(address);
+                t.address = address;
+                t.in_alias_pool = AtomicBool::new(in_pool);
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
                 #[cfg(test)]
@@ -780,11 +937,19 @@ impl Textures {
                     let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(first) = there(&all) {
                         // (Nobody has seen this one.)
-                        self.counts.given_up.fetch_add(t.bytes, Relaxed);
+                        first.last_used.store(self.play_frame.load(Relaxed), Relaxed);
+                        self.counts.given_up.fetch_add(t.bytes(), Relaxed);
                         return Some(first);
                     }
                     all.insert(object, t.clone())
                 };
+                if let Some(entry) = self.cold_returns.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&object)
+                    && entry.0
+                {
+                    entry.0 = false;
+                    entry.1 = entry.1.saturating_add(1);
+                    self.counts.cold_returned.fetch_add(1, Relaxed);
+                }
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
                 if let Some(before) = before {
@@ -812,6 +977,7 @@ impl Textures {
     pub(crate) fn made_at(&self, address: u64, object: usize) {
         if address != 0 {
             self.targets.write().unwrap_or_else(|e| e.into_inner()).insert(address, object);
+            self.address_of.write().unwrap_or_else(|e| e.into_inner()).insert(object, address);
         }
     }
     /// The last one it made there, for a view that names it by the address.
@@ -835,6 +1001,8 @@ impl Textures {
         if let Some(id) = self.get(object).map(|t| t.id) {
             self.released(object, id);
         }
+        self.address_of.write().unwrap_or_else(|e| e.into_inner()).remove(&object);
+        self.cold_returns.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
     }
 
     /// Texture `id` is an object's no longer: it goes as said above. (The object may have another by now.)
@@ -965,15 +1133,16 @@ impl Textures {
                 tell(p.rows.address, p.rows.bytes);
             }
         }
-        self.counts.given_up.fetch_add(t.bytes, Relaxed);
-        self.waiting.fetch_add(t.bytes, Relaxed);
+        let bytes = t.bytes();
+        self.counts.given_up.fetch_add(bytes, Relaxed);
+        self.waiting.fetch_add(bytes, Relaxed);
         let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
-        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, tex: t });
+        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, bytes, tex: t });
     }
 
     /// How many bytes were given up and are not gone yet.
     pub(crate) fn given_up(&self) -> u64 {
-        self.gone.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|g| g.tex.bytes).sum()
+        self.gone.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|g| g.bytes).sum()
     }
 
     /// The engine is about to make a texture the card writes. If much was given up and waits for its frames to pass, that goes first: when a setting
@@ -1012,14 +1181,14 @@ impl Textures {
             for mut g in std::mem::take(&mut *gone) {
                 // Who still has one may begin a list with it: that waits as before. (Nobody comes to have one any more.)
                 if these.contains(&g.tex.id) && !g.held {
-                    self.waiting.fetch_sub(g.tex.bytes, Relaxed);
+                    self.waiting.fetch_sub(g.bytes, Relaxed);
                     g.held = Arc::strong_count(&g.tex) > 1;
-                    held += if g.held { g.tex.bytes } else { 0 };
+                    held += if g.held { g.bytes } else { 0 };
                 }
-                if these.contains(&g.tex.id) && Arc::strong_count(&g.tex) == 1 { went.push(g.tex) } else { gone.push_back(g) }
+                if these.contains(&g.tex.id) && Arc::strong_count(&g.tex) == 1 { went.push((g.bytes, g.tex)) } else { gone.push_back(g) }
             }
         }
-        let (count, bytes) = (went.len(), went.iter().map(|t| t.bytes).sum::<u64>());
+        let (count, bytes) = (went.len(), went.iter().map(|(b, _)| *b).sum::<u64>());
         // (Released outside the lock.)
         drop(went);
         tracing::info!(
@@ -1033,7 +1202,79 @@ impl Textures {
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+        let t = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned();
+        if let Some(t) = &t {
+            t.last_used.store(self.play_frame.load(Relaxed), Relaxed);
+        }
+        t
+    }
+
+    #[inline]
+    pub(crate) fn play_now(&self) -> u64 {
+        self.play_frame.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_play_frame(&self, delta: u64) {
+        self.play_frame.fetch_add(delta, Relaxed);
+    }
+
+    /// Lock-free touch from ready-table borrows (`Views::entry`) where only `Tex::id` is at hand.
+    #[inline]
+    pub(crate) fn touch_id(&self, id: u32) {
+        if id != 0 {
+            self.used_by_id[(id as usize) & (USED_RING - 1)].store(self.play_frame.load(Relaxed), Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn last_touched(&self, t: &Tex) -> u64 {
+        t.last_used.load(Relaxed).max(self.used_by_id[(t.id as usize) & (USED_RING - 1)].load(Relaxed))
+    }
+
+    /// Cold alias-pool render-target candidates sorted largest-first, along with each candidate's `max_touched` cutoff.
+    pub(super) fn cold_candidates(&self, now_play: u64) -> Vec<(usize, Arc<Tex>, u64, u64)> {
+        let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+        let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
+        let returns = self.cold_returns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (&object, tex) in all.iter() {
+            if !tex.in_alias_pool.load(Relaxed) || tex.in_place.is_some() {
+                continue;
+            }
+            let bytes = tex.bytes();
+            if bytes < COLD_MIN_BYTES || copied.get(&tex.address) == Some(&object) {
+                continue;
+            }
+            let ret = returns.get(&object).map_or(0, |&(_, r)| r);
+            let rest_needed = COLD_REST_FRAMES << ret.min(4);
+            let touched = self.last_touched(tex);
+            if now_play.saturating_sub(touched) >= rest_needed {
+                out.push((object, tex.clone(), bytes, now_play.saturating_sub(rest_needed)));
+            }
+        }
+        out.sort_unstable_by_key(|c| std::cmp::Reverse(c.2));
+        out
+    }
+
+    /// Atomically retires a cold alias-pool texture if it is still the same `id` and has not been touched since `max_touched`.
+    pub(super) fn evict_cold_candidate(&self, object: usize, id: u32, max_touched: u64) -> Option<Arc<Tex>> {
+        let t = {
+            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            let still_cold = all.get(&object).is_some_and(|t| t.id == id && self.last_touched(t) <= max_touched);
+            if !still_cold {
+                return None;
+            }
+            all.remove(&object)?
+        };
+        {
+            let mut returns = self.cold_returns.lock().unwrap_or_else(|e| e.into_inner());
+            returns.entry(object).or_insert((false, 0)).0 = true;
+        }
+        self.counts.cold_evicted.fetch_add(1, Relaxed);
+        self.counts.cold_evicted_bytes.fetch_add(t.bytes(), Relaxed);
+        self.retire(t.clone());
+        Some(t)
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.
@@ -1051,6 +1292,9 @@ impl Textures {
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        if super::frames::in_world_now() {
+            self.play_frame.fetch_add(1, Relaxed);
+        }
         let mut done = Vec::new();
         {
             let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
@@ -1058,8 +1302,8 @@ impl Textures {
                 done.extend(gone.pop_front());
             }
         }
-        self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.tex.bytes).sum(), Relaxed);
-        self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
+        self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.bytes).sum(), Relaxed);
+        self.tell_of_many(done.iter().map(|g| g.bytes).sum());
         // (Freed outside the lock.)
         drop(done);
     }
@@ -1089,7 +1333,7 @@ impl Textures {
 
     /// The bytes of those that are there.
     pub(super) fn bytes_there(&self) -> u64 {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.bytes).sum()
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.bytes()).sum()
     }
 
     pub(crate) fn line(&self) -> String {
@@ -1099,15 +1343,18 @@ impl Textures {
         let since: [f64; 5] = std::array::from_fn(|i| now[i].saturating_sub(before[i]) as f64);
         let a_frame = |i: usize| since[i] / since[0].max(1.0);
         const MIB: f64 = (1 << 20) as f64;
-        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
+        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes()));
         format!(
-            "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} cold-reclaimed with {} MiB and {} reborn, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out)",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
             c.released.load(Relaxed),
+            c.cold_evicted.load(Relaxed),
+            c.cold_evicted_bytes.load(Relaxed) >> 20,
+            c.cold_returned.load(Relaxed),
             c.failed.load(Relaxed),
             c.twins.load(Relaxed),
             c.taken_over.load(Relaxed),
@@ -1195,7 +1442,7 @@ mod tests {
         assert_eq!([&c.made, &c.again, &c.released].map(|n| n.load(Relaxed)), [2, 0, 0]);
         // One of another shape is put in its place, and the one before goes with the frames.
         let next = all.of(0x2000, &words(3, 128, 64, 1, 1, 10, 1, TARGET)).unwrap();
-        assert!(next.id != first.id && all.given_up() == first.bytes);
+        assert!(next.id != first.id && all.given_up() == first.bytes());
         assert_eq!([&c.made, &c.again].map(|n| n.load(Relaxed)), [3, 1]);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
@@ -1346,5 +1593,24 @@ mod tests {
 
     fn cases_first() -> [u32; 14] {
         words(3, 256, 256, 1, 1, 10, 1, TARGET | UNORDERED)
+    }
+
+    #[test]
+    fn depth_uav_shadow_twins_stay_unallocated_until_unordered_use() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let t = all.make(Shape::of(&words(3, 512, 512, 1, 1, 20, 1, DEPTH | UNORDERED))).expect("depth+uav");
+        let base_bytes = t.bytes();
+        assert!(!t.has_twins() && all.counts.twins.load(Relaxed) == 0);
+        // Plain SRV / DSV inspection must not materialize shadow UAV twins.
+        assert_eq!(t.viewed(false, 0).as_raw(), t.resource.as_raw());
+        assert!(t.view(None, false).is_some() && t.target_view(None, true).is_some());
+        assert!(!t.has_twins() && t.bytes() == base_bytes);
+        // Unordered view lazily materializes both planes (depth + stencil) and accounts their VRAM.
+        let twin0 = t.viewed(true, 0).as_raw();
+        let twin1 = t.viewed(true, 1).as_raw();
+        assert!(t.has_twins() && twin0 != t.resource.as_raw() && twin1 != t.resource.as_raw() && twin0 != twin1);
+        assert!(t.bytes() > base_bytes && all.counts.twins.load(Relaxed) == 1);
+        assert!(gpu.complaints().is_empty());
     }
 }

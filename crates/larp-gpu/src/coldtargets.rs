@@ -61,10 +61,24 @@ fn mode_of(value: Option<&str>) -> Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = mode_of(std::env::var("LARP_COLD_TARGETS").ok().as_deref());
+        let raw = std::env::var("LARP_COLD_TARGETS").ok();
+        let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let mode = match trimmed {
+            Some(v) => mode_of(Some(v)),
+            None => {
+                let guard_off = std::env::var("LARP_VRAM_GUARD")
+                    .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+                let dedicated = crate::cardmem::dedicated_bytes();
+                if !guard_off && dedicated != 0 && dedicated < (10 << 30) {
+                    Mode::Short
+                } else {
+                    Mode::Never
+                }
+            }
+        };
         tracing::info!(
             ?mode,
-            "alias pool: copies at rest evicted (LARP_COLD_TARGETS, default off; 1 while the card is nearly full, always)"
+            "alias pool: copies at rest evicted (LARP_COLD_TARGETS, default Short under 10 GiB VRAM; 1 while the card is nearly full, always, 0 off)"
         );
         mode
     })

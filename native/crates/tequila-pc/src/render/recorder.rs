@@ -474,6 +474,7 @@ impl Renderer {
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
     pub(crate) fn frame(&self) {
         super::card::look();
+        super::pressure::frame();
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }
@@ -1603,7 +1604,7 @@ impl Recorder {
         for &entry in entries {
             // SAFETY: the caller's.
             let Some(Says::Unordered { resource, desc }) = (unsafe { self.says(pipe, 1, entry) }) else { continue };
-            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins[0].is_some()) else { continue };
+            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.has_twins()) else { continue };
             let Some((_, part)) = tex.view(desc.as_ref(), true) else { continue };
             let all = counted && texels != 0 && [tex.title.width as u32, tex.title.height].iter().zip(groups).all(|(&size, n)| u64::from(n) * u64::from(texels) >= u64::from(size));
             let at = found.iter().position(|f| f.0.id == tex.id).unwrap_or_else(|| {

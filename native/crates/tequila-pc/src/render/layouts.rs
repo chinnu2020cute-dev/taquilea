@@ -413,7 +413,7 @@ impl Tracker {
     fn turn(pending: &mut Pending, waits: &mut Waits, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
-        let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+        let twins = state.tex.twin_ptrs();
         let of = [mips, slices];
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
@@ -452,7 +452,7 @@ impl Tracker {
     /// The engine says how a part of a texture is used from here on: shaders write it, or not. `now`: the change is due (a list of ours is
     /// being recorded, and it is no target the part becomes, which binding it sees to).
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
-        let to = if written && tex.written() { Layout::Written } else { Layout::Home };
+        let to = if written && (tex.flags & super::textures::UNORDERED != 0 || tex.ensure_twins()) { Layout::Written } else { Layout::Home };
         if to == Layout::Home && !self.states.contains_key(&tex.id) {
             return;
         }
@@ -471,7 +471,7 @@ impl Tracker {
     /// twin first, and a plane it leaves alone stays where it is, until something else comes ([`Self::others`]).
     pub(crate) fn does(&mut self, tex: &Tex, does: [Writes; 2]) {
         let Some(state) = self.states.get_mut(&tex.id) else { return };
-        if shape(tex)[..2] != [1, 1] || tex.twins[0].is_none() {
+        if shape(tex)[..2] != [1, 1] || !tex.has_twins() {
             return;
         }
         let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
@@ -905,7 +905,9 @@ mod tests {
         let device = &gpu.device;
         let textures = Textures::new(device).expect("textures");
         let tex = texture(&textures, 1, 3, 53, DEPTH | UNORDERED);
-        let twin = tex.twins[0].clone().expect("one for shaders to write");
+        assert!(!tex.has_twins(), "depth UAV shadow twins are lazy until first UAV view or write");
+        let twin = tex.viewed(true, 0).clone();
+        assert!(tex.has_twins());
         let bytes = crate::render::testgpu::committed(device, D3D12_HEAP_TYPE_DEFAULT, 6 * SLICE, D3D12_RESOURCE_FLAG_NONE);
         let texels: Vec<u8> = (0..3 * SLICE / 2).flat_map(|i| ((i * 37 + 11) as u16).to_le_bytes()).collect();
         gpu.write_buffer(&bytes, 0, &texels);

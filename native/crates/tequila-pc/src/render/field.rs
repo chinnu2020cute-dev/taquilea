@@ -84,12 +84,18 @@ fn blocks_of(at: u64, bytes: u64) -> std::ops::Range<usize> {
 }
 
 impl Books {
-    /// Addresses for a piece: the first place that is long enough and has memory already, else the first one.
+    /// Addresses for a piece: the tightest gap that already has memory (`LARP_CITY_BEST_GAP`), else the lowest address.
     fn addresses(&mut self, bytes: u64) -> Option<u64> {
         let fits = |(_, len): &(&u64, &u64)| **len >= bytes;
         let ready = |(at, _): &(&u64, &u64)| self.blocks.get(blocks_of(**at, bytes)).is_some_and(|b| b.iter().all(|b| b.heap.is_some()));
         // (Some thousands at the most, and few are taken in a frame.)
-        let found = self.free.iter().filter(fits).find(ready).or_else(|| self.free.iter().find(fits));
+        let found = self
+            .free
+            .iter()
+            .filter(fits)
+            .filter(ready)
+            .min_by_key(|(at, len)| (**len, **at))
+            .or_else(|| self.free.iter().find(fits));
         let (&at, &len) = found?;
         self.free.remove(&at);
         if len > bytes {
@@ -185,7 +191,7 @@ impl Field {
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: a plain creation.
-            card::again(|| unsafe { self.device.CreateHeap(&desc, &mut heap) }, || {}).map_err(err("a field's memory"))?;
+            card::again(|| unsafe { self.device.CreateHeap(&desc, &mut heap) }, super::files_card::empties).map_err(err("a field's memory"))?;
             let heap = heap.ok_or("no memory for a field")?;
             card::stays(&self.device, &heap, true);
             self.map(n, Some(&heap));
@@ -233,7 +239,8 @@ impl Field {
             }
         }
         let mut freed = Vec::new();
-        while b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || card::is_done_with(at)) {
+        let kept = if card::over_target() { 30 } else { KEPT };
+        while b.empty.front().is_some_and(|&(since, _, at)| since + kept <= now || card::is_done_with(at)) {
             let (since, n, _) = b.empty.pop_front().expect("just seen");
             // (Used again since: if it ran empty again, that is written down behind this one.)
             let again = b.empty.iter().any(|&(later, m, _)| m == n && later > since);

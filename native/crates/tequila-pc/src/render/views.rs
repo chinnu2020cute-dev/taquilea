@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -414,6 +414,8 @@ pub(crate) struct Views {
     shows: Box<[Mutex<HashMap<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
+    /// Persistent slots currently showing an alias-pool texture, so cold reclamation can demote them back to [`Self::unborn`].
+    aliased: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
     /// The handle each slot shows, or showed last, a texture of the files of.
@@ -479,6 +481,7 @@ impl Views {
             sampled: Mutex::new((samplers::goes_by(), HashMap::new())),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
+            aliased: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
@@ -983,6 +986,9 @@ impl Views {
         if place < TITLE
             && let Some(lender) = records::origin(&w)
         {
+            if let Some(id) = self.texture_of.get(lender as usize).map(|t| t.load(Relaxed)).filter(|&id| id != 0) {
+                self.textures.touch_id(id);
+            }
             let making = self.places.making(place);
             if let Some(anew) = self.places.borrow(place, lender, records::sum(&w)) {
                 self.counts.same.fetch_add(1, Relaxed);
@@ -1041,7 +1047,7 @@ impl Views {
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let is = |r: &ID3D12Resource| r.as_raw() as usize == stands();
         !match shard.get(&slot) {
-            Some(Keep::Ours(t)) => is(&t.resource) || t.twins.iter().flatten().any(is),
+            Some(Keep::Ours(t)) => is(&t.resource) || t.twins.iter().filter_map(OnceLock::get).any(is),
             Some(Keep::File(t)) => is(t.resource()),
             None => false,
         }
@@ -1108,7 +1114,7 @@ impl Views {
             None => return,
             Some(Keep::Ours(t)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
-                self.counts.ended_bytes.fetch_add(t.bytes, Relaxed);
+                self.counts.ended_bytes.fetch_add(t.bytes(), Relaxed);
             }
             Some(_) => {}
         }
@@ -1289,6 +1295,15 @@ impl Views {
 
     fn unborn(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
         self.unborn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_aliased(&self, object: usize, entry: Unborn) {
+        let mut aliased = self.aliased.lock().unwrap_or_else(|e| e.into_inner());
+        let its = aliased.entry(object).or_default();
+        if its.len() > 64 {
+            its.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
+        }
+        its.push(entry);
     }
 
     /// The engine wrote a view for one draw at `record`: into `slot` of the ring. `false`: the slot shows nothing.
@@ -1517,10 +1532,13 @@ impl Views {
             }
         }
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
-            Some((words, part)) => {
+            Some((view_words, part)) => {
                 let tex = tex.expect("it has a view");
-                self.turn(slot, Some(Keep::Ours(tex.clone())));
-                self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
+                let turn = self.turn(slot, Some(Keep::Ours(tex.clone())));
+                self.texture(slot, tex.viewed(unordered, part.plane), Some(&view_words), unordered);
+                if !Self::of_ring(slot) && tex.in_alias_pool.load(Relaxed) && tex.in_place.is_none() {
+                    self.note_aliased(object, Unborn { slot, turn, shape: *shape, words: words.copied(), unordered });
+                }
             }
             None => {
                 self.turn(slot, None);
@@ -1693,7 +1711,90 @@ impl Views {
         }
         // (Released outside the lock: the last holder of a texture frees it.)
         drop(done);
+        if now.is_multiple_of(30) && super::frames::in_world_now() {
+            self.reclaim_cold_targets(false);
+        }
         self.files.frame();
+    }
+
+    /// Reclaims idle alias-pool render targets back into [`Self::unborn`] (`NULL` descriptors) when VRAM is near or past target.
+    pub(crate) fn reclaim_cold_targets(&self, force: bool) -> u64 {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ColdMode {
+            Off,
+            Auto,
+            Always,
+        }
+        static MODE: OnceLock<ColdMode> = OnceLock::new();
+        let mode = *MODE.get_or_init(|| {
+            if std::env::var("LARP_VRAM_GUARD").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
+                return ColdMode::Off;
+            }
+            match std::env::var("LARP_COLD_TARGETS").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Some("0" | "off" | "false" | "no") => ColdMode::Off,
+                Some("always") => ColdMode::Always,
+                _ => ColdMode::Auto,
+            }
+        });
+        if !force && mode == ColdMode::Off {
+            return 0;
+        }
+        let over_target = super::card::over_target();
+        let (cap_bytes, mut excess) = if force || mode == ColdMode::Always {
+            (256 << 20, u64::MAX)
+        } else {
+            let Some([used, room, _]) = super::card::memory().filter(|m| m[1] != 0) else { return 0 };
+            let high_water = super::limit::target_of(room).saturating_mul(85) / 100;
+            if !over_target && used < high_water {
+                return 0;
+            }
+            let cap = if over_target { 256 << 20 } else { 128 << 20 };
+            (cap, used.saturating_sub(high_water).max(1 << 20))
+        };
+        let now_play = self.textures.play_now();
+        let candidates = self.textures.cold_candidates(now_play);
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut freed = 0u64;
+        for (object, tex, bytes, max_touched) in candidates {
+            if freed >= cap_bytes || excess == 0 {
+                break;
+            }
+            let Some(evicted) = self.textures.evict_cold_candidate(object, tex.id, max_touched) else { continue };
+            let entries = self.aliased.lock().unwrap_or_else(|e| e.into_inner()).remove(&object).unwrap_or_default();
+            self.went.fetch_add(1, Relaxed);
+            for v in entries {
+                {
+                    let _making = self.places.making(v.slot);
+                    if self.turns[v.slot as usize].load(Relaxed) != v.turn {
+                        continue;
+                    }
+                    if self.texture_of[v.slot as usize].load(Relaxed) != evicted.id {
+                        continue;
+                    }
+                    let turn = self.turn(v.slot, None);
+                    self.null(v.slot, v.words.map_or(4, |w| w[1].clamp(2, 10)));
+                    let mut unborn = self.unborn();
+                    if let Some(reborn) = self.textures.fitting(object, &v.shape) {
+                        drop(unborn);
+                        if let Some((view_words, part)) = reborn.view(v.words.as_ref(), v.unordered) {
+                            let new_turn = self.turn(v.slot, Some(Keep::Ours(reborn.clone())));
+                            self.texture(v.slot, reborn.viewed(v.unordered, part.plane), Some(&view_words), v.unordered);
+                            if reborn.in_alias_pool.load(Relaxed) && reborn.in_place.is_none() {
+                                self.note_aliased(object, Unborn { turn: new_turn, ..v });
+                            }
+                        }
+                    } else {
+                        unborn.entry(object).or_default().push(Unborn { turn, ..v });
+                    }
+                }
+                self.tell_borrowers(v.slot);
+            }
+            freed = freed.saturating_add(bytes);
+            excess = excess.saturating_sub(bytes);
+        }
+        freed
     }
 
     /// Counts why something shows nothing, and says the first few whole.
@@ -1826,6 +1927,7 @@ impl Hears for Views {
 
     fn gone(&self, object: usize, address: u64, _: bool) {
         self.unborn().remove(&object);
+        self.aliased.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
         self.textures.let_go(object, address);
         if files::is_handle(address) {
             self.files.object_gone(address);
@@ -2499,5 +2601,51 @@ mod tests {
         assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (12, 5, 0));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn cold_alias_pool_targets_demote_to_unborn_and_rebirth_with_exponential_backoff() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures.clone(), tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let views_weak = Arc::downgrade(&v);
+        textures.on_birth(Box::new(move |obj| {
+            if let Some(views) = views_weak.upgrade() {
+                views.born(obj);
+            }
+        }));
+        // 1024x1024 RGBA8 target (~4 MiB >= COLD_MIN_BYTES).
+        let shape = [3, 0, 0, 0, 1024, 0, 1024, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        let object = 0xb000usize;
+        let tex = textures.of(object, &shape).expect("alias target");
+        tex.in_alias_pool.store(true, Relaxed);
+        let first_id = tex.id;
+        drop(tex);
+        v.own(200, object, &shape, None, false);
+        assert_eq!(v.shown(200), Some(format!("tex{first_id}")));
+        // Before resting COLD_REST_FRAMES, nothing is evicted.
+        textures.advance_play_frame(super::super::textures::COLD_REST_FRAMES - 1);
+        assert_eq!(v.reclaim_cold_targets(true), 0);
+        // Once cold, it demotes slot 200 back to NULL + Unborn.
+        textures.advance_play_frame(1);
+        assert!(v.reclaim_cold_targets(true) >= 4 << 20);
+        assert!(textures.get(object).is_none());
+        assert_eq!(v.shown(200), None);
+        assert!(!v.is_stale(200));
+        // Next write recreates it via `Textures::of` -> `Views::born`, restoring slot 200 automatically
+        // and doubling its required rest window (`2 * COLD_REST_FRAMES`).
+        let reborn = textures.of(object, &shape).expect("reborn target");
+        reborn.in_alias_pool.store(true, Relaxed);
+        let second_id = reborn.id;
+        assert_ne!(first_id, second_id);
+        assert_eq!(v.shown(200), Some(format!("tex{second_id}")));
+        assert_eq!(textures.counts.cold_returned.load(Relaxed), 1);
+        textures.advance_play_frame(super::super::textures::COLD_REST_FRAMES);
+        assert_eq!(v.reclaim_cold_targets(true), 0, "backoff holds reborn target for 2x rest");
+        textures.advance_play_frame(super::super::textures::COLD_REST_FRAMES);
+        assert!(v.reclaim_cold_targets(true) >= 4 << 20);
+        assert!(gpu.complaints().is_empty());
     }
 }

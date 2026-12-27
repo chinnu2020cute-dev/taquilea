@@ -75,6 +75,13 @@ static ADVICE: AtomicBool = AtomicBool::new(true);
 static LIMITS: AtomicBool = AtomicBool::new(false);
 /// Whether the frame rate is there while no panel says it.
 static FPS_LINE: AtomicBool = AtomicBool::new(false);
+/// Whether `rrb` (`LARP_RRB`) was explicitly configured via environment or menu.
+static RRB_EXPLICIT: AtomicBool = AtomicBool::new(false);
+
+#[allow(dead_code)]
+pub(crate) fn rrb_explicit() -> bool {
+    RRB_EXPLICIT.load(Relaxed)
+}
 
 /// What the driver's profile had for the game's programs at this start, in MiB; nought: no answer.
 pub(crate) static SHADER_HEAP: AtomicU32 = AtomicU32::new(0);
@@ -121,7 +128,10 @@ pub fn set(key: &str, value: &str) -> bool {
     let (value, on) = (values[at], values[at] == "1");
     match key {
         "card_budget" => limit::set_most(value.parse().ok()),
-        "rrb" => limit::set_beside(on),
+        "rrb" => {
+            RRB_EXPLICIT.store(true, Relaxed);
+            limit::set_beside(on);
+        }
         "ram_trim" => trim::set(trim::Mode::named(value).unwrap_or(trim::Mode::Off)),
         "pipeline_release" => render::pipelines_stay(!on),
         "audio_heap_lock" => tequila_sound::stays(on),
@@ -164,6 +174,16 @@ pub(crate) fn turn_fps_line() {
 /// F2: shows or hides what limits the frames.
 pub(crate) fn turn_limits() {
     set("what_limits_fps", if limits() { "0" } else { "1" });
+}
+
+/// Auto-enables `rrb` on tight-VRAM (< 10 GiB) cards unless `LARP_RRB` was explicitly set.
+pub(crate) fn default_rrb_for_tight_card() {
+    if !RRB_EXPLICIT.load(Relaxed)
+        && let Some(i) = find("rrb")
+    {
+        AT[i].store(1, Relaxed);
+        limit::set_beside(true);
+    }
 }
 
 /// Before the card, the sound and the system: the rows as the environment has them, else as they are by themselves. The title's program is at `base`.
