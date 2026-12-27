@@ -18,7 +18,7 @@
 //! A texture of the game's files can take milliseconds to be there: its slot holds nothing until it is. All of them are ours ([`Files`], which
 //! tells the slots when something has come, [`Shows`]): those the engine streams, those it loads with a resource, and those it writes itself into
 //! memory of its own. A texture the game draws or computes is made when it first does ([`Textures::of`]): its slots hold nothing until then
-//! ([`Views::born`]).
+//! ([`Views::born`]). The same again when such a texture was given back because it was idle ([`Views::rested`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -414,6 +414,8 @@ pub(crate) struct Views {
     shows: Box<[Mutex<HashMap<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
+    /// Views that show a texture that may be given back when idle ([`Tex::rests`]), by the object: what writes them anew.
+    large: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
     /// The handle each slot shows, or showed last, a texture of the files of.
@@ -479,6 +481,7 @@ impl Views {
             sampled: Mutex::new((samplers::goes_by(), HashMap::new())),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
+            large: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
@@ -1287,6 +1290,35 @@ impl Views {
         }
     }
 
+    /// The object's texture was given back: the slots that show it show nothing until there is another, like those of one nothing was done with.
+    pub(crate) fn rested(&self, object: usize) {
+        let Some(all) = self.large().remove(&object) else { return };
+        for v in all {
+            {
+                let _making = self.places.making(v.slot);
+                if self.turns[v.slot as usize].load(Relaxed) != v.turn {
+                    continue;
+                }
+                // (It finds no texture, or one that was made meanwhile.)
+                self.own(v.slot, object, &v.shape, v.words.as_ref(), v.unordered);
+            }
+            self.tell_borrowers(v.slot);
+        }
+    }
+
+    fn large(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
+        self.large.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds a view to an object's, and now and then forgets those written over since.
+    fn remember(&self, all: &mut Map<usize, Vec<Unborn>>, object: usize, view: Unborn) {
+        let its = all.entry(object).or_default();
+        if its.len() > 64 {
+            its.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
+        }
+        its.push(view);
+    }
+
     fn unborn(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
         self.unborn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1502,11 +1534,7 @@ impl Views {
                 // (Whoever makes it now puts it into the books first and looks here after that.)
                 tex = self.textures.fitting(object, shape);
                 if tex.is_none() {
-                    let its = unborn.entry(object).or_default();
-                    if its.len() > 64 {
-                        its.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
-                    }
-                    its.push(Unborn { slot, turn, shape: *shape, words: words.copied(), unordered });
+                    self.remember(&mut unborn, object, Unborn { slot, turn, shape: *shape, words: words.copied(), unordered });
                     return;
                 }
             } else if unordered {
@@ -1517,10 +1545,23 @@ impl Views {
             }
         }
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
-            Some((words, part)) => {
+            Some((seen, part)) => {
                 let tex = tex.expect("it has a view");
-                self.turn(slot, Some(Keep::Ours(tex.clone())));
-                self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
+                let turn = self.turn(slot, Some(Keep::Ours(tex.clone())));
+                self.texture(slot, tex.viewed(unordered, part.plane), Some(&seen), unordered);
+                if Self::of_ring(slot) {
+                    // (The draw this view is for reads it.)
+                    self.textures.used(&tex);
+                } else if tex.rests {
+                    let mut large = self.large();
+                    // (Whoever gives it back takes it out of the books first and looks here after that.)
+                    if self.textures.still(object, tex.id) {
+                        self.remember(&mut large, object, Unborn { slot, turn, shape: *shape, words: words.copied(), unordered });
+                    } else {
+                        drop(large);
+                        self.own(slot, object, shape, words, unordered);
+                    }
+                }
             }
             None => {
                 self.turn(slot, None);
@@ -1826,6 +1867,7 @@ impl Hears for Views {
 
     fn gone(&self, object: usize, address: u64, _: bool) {
         self.unborn().remove(&object);
+        self.large().remove(&object);
         self.textures.let_go(object, address);
         if files::is_handle(address) {
             self.files.object_gone(address);
@@ -2111,6 +2153,100 @@ mod tests {
         (0..=FRAMES).for_each(|_| v.frame());
         assert_eq!(there(&[&stays]), [false]);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The books of a game that has run for a while, wired as the renderer wires them.
+    fn running(gpu: &Gpu, idle: bool) -> (Arc<Textures>, Arc<Views>) {
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let mut textures = Textures::new(&gpu.device).expect("textures");
+        textures.idle = idle;
+        let textures = Arc::new(textures);
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures.clone(), tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let of = Arc::downgrade(&v);
+        textures.on_birth(Box::new(move |object| of.upgrade().expect("the views").born(object)));
+        let of = Arc::downgrade(&v);
+        textures.on_rest(Box::new(move |object| of.upgrade().expect("the views").rested(object)));
+        (textures, v)
+    }
+
+    fn target(width: u32, height: u32) -> [u32; 14] {
+        [3, 0, 0, 0, width, 0, height, 1 | 1 << 16, 28, 1, 0, 0, 1, 0]
+    }
+
+    /// Without `get`, which counts as a use.
+    fn there(textures: &Textures, object: usize) -> Option<u32> {
+        textures.all().iter().find(|(o, _)| *o == object).map(|(_, t)| t.id)
+    }
+
+    /// The map's targets are used while it is open and never after: their memory goes, and comes back when the engine uses them again.
+    #[test]
+    fn a_large_target_nobody_uses_goes_and_comes_back() {
+        let Some(gpu) = Gpu::get() else { return };
+        let (textures, v) = running(&gpu, true);
+        let frames = |n: u32| (0..n).for_each(|_| (textures.frame(), v.frame()).0);
+        frames(700);
+        let (large, small) = (target(3840, 2160), target(64, 64));
+        // Two places are written before anything is done with it, one after; a fourth is written over with something else.
+        v.own(101, 0x7000, &large, None, false);
+        v.own(102, 0x7000, &large, None, false);
+        let first = textures.of(0x7000, &large).expect("a texture");
+        v.own(103, 0x7000, &large, None, false);
+        v.own(104, 0x7000, &large, None, false);
+        textures.of(0x8000, &small).expect("another");
+        v.own(104, 0x8000, &small, None, false);
+        let (old, id) = (Arc::downgrade(&first), first.id);
+        drop(first);
+        frames(200);
+        assert_eq!(there(&textures, 0x7000), Some(id), "not idle for long enough yet");
+        for round in [1, 2] {
+            frames(if round == 1 { 100 } else { 300 } + 30 + FRAMES as u32 + 1);
+            assert_eq!(there(&textures, 0x7000), None, "{round}");
+            assert_eq!(old.strong_count(), 0, "{round}: its memory is not freed");
+            assert_eq!([101, 102, 103].map(|s| v.shown(s)), [None, None, None], "{round}");
+            let other = v.shown(104);
+            assert!(other.is_some());
+            let next = textures.of(0x7000, &large).expect("made anew").id;
+            assert_ne!(next, id);
+            assert_eq!([101, 102, 103].map(|s| v.shown(s)), [0; 3].map(|_| Some(format!("tex{next}"))), "{round}");
+            assert_eq!(v.shown(104), other, "what was written over is left alone");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// What is used, what is small, what was made while the game started and what a window has shown stays; all of it does when that is off.
+    #[test]
+    fn what_is_used_small_old_or_shown_stays() {
+        let Some(gpu) = Gpu::get() else { return };
+        let (textures, v) = running(&gpu, true);
+        let (large, small) = (target(3840, 2160), target(1920, 1080));
+        let at_start = textures.of(0x1000, &large).expect("a texture").id;
+        (0..700).for_each(|_| textures.frame());
+        let little = textures.of(0x2000, &small).expect("a texture").id;
+        let used = textures.of(0x3000, &large).expect("a texture").id;
+        let shown = textures.of(0x4000, &large).expect("a texture");
+        shown.presented.store(true, Relaxed);
+        let read = textures.of(0x5000, &large).expect("a texture").id;
+        v.own(101, 0x2000, &small, None, false);
+        for _ in 0..500 {
+            textures.frame();
+            v.frame();
+            textures.of(0x3000, &large);
+            textures.get(0x5000);
+        }
+        assert_eq!([0x1000, 0x2000, 0x3000, 0x4000, 0x5000].map(|o| there(&textures, o)), [at_start, little, used, shown.id, read].map(Some));
+        assert_eq!(v.shown(101), Some(format!("tex{little}")));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn with_that_off_an_idle_large_target_stays() {
+        let Some(gpu) = Gpu::get() else { return };
+        let (textures, _v) = running(&gpu, false);
+        (0..700).for_each(|_| textures.frame());
+        let id = textures.of(0x7000, &target(3840, 2160)).expect("a texture").id;
+        (0..500).for_each(|_| textures.frame());
+        assert_eq!(there(&textures, 0x7000), Some(id));
     }
 
     /// What is said to be a format for buffers is one, and what is none is refused before the card hears of it.
