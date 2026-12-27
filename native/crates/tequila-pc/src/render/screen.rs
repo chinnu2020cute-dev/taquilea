@@ -357,6 +357,8 @@ impl State {
             // SAFETY: the engine's array of as many resources.
             let object = unsafe { get::<usize>(p.resources as usize) };
             let tex = self.textures.get(object).ok_or("nothing was drawn into its picture")?;
+            // (The back buffers and the interface's plane are never given back as idle.)
+            tex.presented.store(true, std::sync::atomic::Ordering::Relaxed);
             let format = shown_as(tex.format).ok_or_else(|| format!("no window shows format {}", tex.format))?;
             Ok((tex, format))
         };
