@@ -108,6 +108,7 @@ import { createModsPage } from './mods/mods'
 import './trophies/trophies.css'
 import './picker/picker.css'
 import { createTrophiesPage } from './trophies/trophies'
+import { createSettingsSearch, SETTING_ROWS } from './settings-search'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
@@ -2853,8 +2854,19 @@ function drawSettingsTabContent(): void {
     resetBtn.hidden = settingsTab === 'game'
   }
 
-  if (settingsTab === 'graphics') {
-    host.innerHTML = `
+  if (settingsTab === 'keybinds' && !bindingsState && !bindingsLoading && !bindingsError) {
+    void refreshBindings()
+  }
+  settingsSearch.stale()
+  host.innerHTML = settingsTabHtml(settingsTab, search)
+  lightFoundSetting()
+  if (settingsTab === 'game') updateChrome()
+}
+
+/** The content of one settings tab; `filter` is what the Advanced tab's own field says. */
+function settingsTabHtml(id: SettingsTab, filter = ''): string {
+  if (id === 'graphics') {
+    return `
       ${renderShareSettings()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
@@ -2865,27 +2877,19 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">World &amp; Performance</h3>
         <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
       </div>`
-    return
   }
 
-  if (settingsTab === 'upscaling') {
-    host.innerHTML = `
+  if (id === 'upscaling') {
+    return `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
-    return
   }
 
-  if (settingsTab === 'keybinds') {
-    if (!bindingsState && !bindingsLoading && !bindingsError) {
-      void refreshBindings()
-    }
-    host.innerHTML = renderKeybindsTab()
-    return
-  }
+  if (id === 'keybinds') return renderKeybindsTab()
 
-  if (settingsTab === 'game') {
-    host.innerHTML = `
+  if (id === 'game') {
+    return `
       <div class="flat-rows">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
@@ -2931,12 +2935,10 @@ function drawSettingsTabContent(): void {
         </div>
       </div>
       ${renderAbout()}`
-    updateChrome()
-    return
   }
 
   // Advanced tab: search bar + Engine Tuning + Overrides + Untested 65 engine fields
-  const words = search.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  const words = filter.toLowerCase().trim().split(/\s+/).filter(Boolean)
   const matches = (...parts: string[]): boolean => {
     if (!words.length) return true
     const hay = parts.join(' ').toLowerCase()
@@ -3009,24 +3011,70 @@ function drawSettingsTabContent(): void {
       </details>`
   }
 
-  host.innerHTML = `
+  return `
     <div class="adv-search-row">
       <div class="search-wrap">
         <span class="search-icon">${icons.search}</span>
-        <input type="text" class="input" id="setting-search" value="${esc(search)}"
+        <input type="text" class="input" id="setting-search" value="${esc(filter)}"
           placeholder="Filter advanced &amp; engine settings…" autocomplete="off" spellcheck="false" aria-label="Filter advanced settings">
-        <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${search ? '' : ' hidden'}>${icons.close}</button>
+        <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${filter ? '' : ' hidden'}>${icons.close}</button>
       </div>
       <button type="button" class="btn sm ghost" data-action="reload-settings" title="Reload settings.ini from disk">
         ${icons.refresh}<span>Reload INI</span>
       </button>
     </div>
-    ${sections || `<div class="empty-state">No advanced settings match “${esc(search.trim())}”.</div>`}`
+    ${sections || `<div class="empty-state">No advanced settings match “${esc(filter.trim())}”.</div>`}`
+}
+
+const settingsSearch = createSettingsSearch({
+  html: id => settingsTabHtml(id),
+  about: key => {
+    const def = definitions.get(key)
+    const field = launchFields.find(f => f.key === key) ?? pathFields.find(f => f.key === key)
+    const text = field && ('help' in field ? field.help : field.description)
+    return [friendlyDescriptions[key], def?.description, text].filter(part => part != null)
+  },
+  go: openSetting,
+})
+
+/** Where the search went last, for as long as that row is lit. */
+let foundSetting: { tab: SettingsTab; at: number } | undefined
+let foundTimer: number | undefined
+
+/** The tab may be drawn again meanwhile, so each drawing lights the row anew. */
+function lightFoundSetting(): HTMLElement | undefined {
+  if (foundSetting?.tab !== settingsTab || search) return undefined
+  const row = el('settings-content')?.querySelectorAll<HTMLElement>(SETTING_ROWS)[foundSetting.at]
+  if (!row) return undefined
+  const folded = row.closest('details')
+  if (folded) folded.open = true
+  row.classList.add('is-found')
+  // The row and not its control: the next Tab gets there, and no key pressed too long changes it.
+  row.tabIndex = -1
+  if (!document.activeElement || document.activeElement === document.body) row.focus({ preventScroll: true })
+  return row
+}
+
+/** To a setting on whichever tab it is, lit for a moment so that the eye finds it. */
+function openSetting(where: SettingsTab, at: number): void {
+  settingsTab = where
+  search = ''
+  foundSetting = { tab: where, at }
+  drawSettingsTabContent()
+  const row = lightFoundSetting()
+  row?.focus({ preventScroll: true })
+  row?.scrollIntoView({ block: 'center' })
+  window.clearTimeout(foundTimer)
+  foundTimer = window.setTimeout(() => {
+    foundSetting = undefined
+    document.querySelector('.is-found')?.classList.remove('is-found')
+  }, 2400)
 }
 
 function renderSettings(): string {
   return `
     <div class="settings-shell">
+      ${settingsSearch.render()}
       <div class="tabs-row">
         <div class="underline-tabs" role="tablist" aria-label="Settings categories">
           ${settingsTabs
@@ -5415,6 +5463,7 @@ async function installUpdate(): Promise<void> {
  * ============================================================================ */
 
 function wireEvents(): void {
+  settingsSearch.wire(app)
   app.addEventListener('click', async event => {
     const target = event.target as HTMLElement
 
@@ -5719,10 +5768,8 @@ function wireEvents(): void {
 
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault()
-      settingsTab = 'advanced'
-      if (tab !== 'Settings') selectTab('Settings')
-      else drawSettingsTabContent()
-      el<HTMLInputElement>('setting-search')?.focus()
+      selectTab('Settings')
+      settingsSearch.focus()
       return
     }
 
