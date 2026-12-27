@@ -6,7 +6,9 @@
 //!
 //! The engine says which pages lie behind which texture ([`memory::pool_pages`]). When something else on one of them was written after a texture was
 //! last used, what the texture held is gone on the console: the engine has to fill it before it reads it again. Such a one can go here too, and is made
-//! anew when it is used. It only does while the card's memory is short, after some seconds, and later each time it had to come back.
+//! anew when it is used. It only does while the card's memory is short, after some seconds. One that had to come back stays from then on: a map or a scope
+//! takes four pictures as large as the screen, and to make them again each time it opened took up to 0.4 seconds of a frame. Only when the memory
+//! is nearly used up it goes once more, behind those that never came back, and later each time.
 //!
 //! After Tequila's `crates/larp-gpu/src/coldtargets.rs` (GPL-3.0-or-later), which puts them away instead.
 use std::collections::HashMap;
@@ -14,7 +16,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::sizes;
+use super::{card, sizes};
 use crate::system::memory;
 
 /// They are looked at this often, and no more often than after so many frames. (More than a list lives for: what two looks lie between is in order.)
@@ -74,6 +76,28 @@ impl Turns {
 struct Came {
     back: u32,
     away: bool,
+}
+
+/// How much there is left of the card's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Left {
+    Enough,
+    /// What nobody will want again goes.
+    Short,
+    /// What came back before goes too.
+    Little,
+}
+
+impl Left {
+    pub(super) fn now() -> Left {
+        if card::tight() {
+            Left::Little
+        } else if card::short() {
+            Left::Short
+        } else {
+            Left::Enough
+        }
+    }
 }
 
 /// Looks one has to rest for that came back so often.
@@ -149,7 +173,7 @@ impl Books {
     }
 
     /// One look over all textures of the pool (the object, its turns, its bytes): which of them go now, by their place in the row.
-    pub(super) fn look<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, short: bool) -> Vec<usize> {
+    pub(super) fn look<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left) -> Vec<usize> {
         let now = self.now.fetch_add(1, Relaxed);
         let all: Vec<_> = all.collect();
         // When each page was written last, by whoever lies there.
@@ -162,31 +186,34 @@ impl Books {
         }
         let came = lock(&self.came);
         let mut found = Found { count: all.len(), ..Default::default() };
-        let mut may: Vec<(u64, usize)> = Vec::new();
+        let mut may: Vec<(u32, u64, usize)> = Vec::new();
         for (n, (object, turns, bytes)) in all.iter().enumerate() {
             found.bytes += bytes;
             let used = turns.used.load(Relaxed);
             // (Two that were used in the time of one look have no order. So the other one has to come a whole look later.)
             let over = || turns.pages.iter().any(|&page| last[page as usize] > used + 1);
-            if now.saturating_sub(used) >= needed(came.get(object).map_or(0, |c| c.back)) && over() {
+            let back = came.get(object).map_or(0, |c| c.back);
+            if now.saturating_sub(used) >= needed(back) && over() {
                 found.resting += bytes;
-                may.push((*bytes, n));
+                if left == Left::Little || back == 0 {
+                    may.push((back, *bytes, n));
+                }
             }
         }
         drop(came);
         lock(&self.looked).found = found;
-        if !short {
+        if left == Left::Enough {
             return Vec::new();
         }
-        // The largest first.
-        may.sort_unstable_by_key(|&(bytes, n)| (std::cmp::Reverse(bytes), n));
+        // Those that came back least often first, and of them the largest.
+        may.sort_unstable_by_key(|&(back, bytes, n)| (back, std::cmp::Reverse(bytes), n));
         let mut sum = 0;
-        let fits = |&(bytes, _): &(u64, usize)| {
+        let fits = |&(_, bytes, _): &(u32, u64, usize)| {
             let fits = sum == 0 || sum + bytes <= MOST_BYTES;
             sum += if fits { bytes } else { 0 };
             fits
         };
-        may.into_iter().filter(fits).take(MOST).map(|(_, n)| n).collect()
+        may.into_iter().filter(fits).take(MOST).map(|(.., n)| n).collect()
     }
 
     /// Whether one that was to go in the last look was not used since. (Asked while nobody can come for it.)
@@ -246,15 +273,16 @@ impl Books {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Left::*;
 
     const MIB: u64 = 1 << 20;
 
     /// Looks `times` times with these used and written before each: what went at the last one.
-    fn looks(books: &Books, all: &[(usize, &Turns, u64)], busy: &[&Turns], times: u32, short: bool) -> Vec<usize> {
+    fn looks(books: &Books, all: &[(usize, &Turns, u64)], busy: &[&Turns], times: u32, left: Left) -> Vec<usize> {
         let mut went = Vec::new();
         for _ in 0..times {
             busy.iter().for_each(|t| t.written(books.now()));
-            went = books.look(all.iter().copied(), short);
+            went = books.look(all.iter().copied(), left);
             if !went.is_empty() {
                 break;
             }
@@ -270,16 +298,16 @@ mod tests {
         let all = [(1, &first, 8 * MIB), (2, &second, 4 * MIB), (3, &third, 64 * MIB), (4, &fourth, MIB), (5, &fifth, MIB)];
         all.iter().for_each(|a| a.1.written(books.now()));
         // Nobody was written since: all stay, however long.
-        assert!(looks(&books, &all, &[], 3 * REST, true).is_empty());
+        assert!(looks(&books, &all, &[], 3 * REST, Little).is_empty());
         // Another goes on being used, and there is room.
-        assert!(looks(&books, &all, &[&second], 3 * REST, false).is_empty());
+        assert!(looks(&books, &all, &[&second], 3 * REST, Enough).is_empty());
         assert_eq!(lock(&books.looked).found.resting, 8 * MIB);
         // And there is none.
-        assert_eq!(looks(&books, &all, &[&second], 1, true), [0]);
+        assert_eq!(looks(&books, &all, &[&second], 1, Short), [0]);
         assert!(books.still(&first) && !books.still(&second));
         // It is looked at as a use, too, when it is only read.
         first.used(books.now());
-        assert!(!books.still(&first) && looks(&books, &all, &[&second], REST - 1, true).is_empty());
+        assert!(!books.still(&first) && looks(&books, &all, &[&second], REST - 1, Little).is_empty());
     }
 
     #[test]
@@ -289,8 +317,8 @@ mod tests {
         let all = [(7, &rare, MIB), (8, &usual, MIB)];
         for back in 0..8 {
             rare.written(books.now());
-            assert!(looks(&books, &all, &[&usual], needed(back) - 1, true).is_empty(), "{back}");
-            assert_eq!(looks(&books, &all, &[&usual], 2, true), [0], "{back}");
+            assert!(looks(&books, &all, &[&usual], needed(back) - 1, Little).is_empty(), "{back}");
+            assert_eq!(looks(&books, &all, &[&usual], 2, Little), [0], "{back}");
             books.went(7, MIB);
             books.made(7, MIB);
             // (Made twice at the same time, or for an object that never went: that is no return.)
@@ -303,6 +331,25 @@ mod tests {
     }
 
     #[test]
+    fn one_that_came_back_stays_until_there_is_little_left() {
+        let books = Books::default();
+        let [map, once, usual] = [vec![1], vec![1], vec![1]].map(Turns::of);
+        let all = [(7, &map, 60 * MIB), (8, &usual, MIB)];
+        map.written(books.now());
+        assert_eq!(looks(&books, &all, &[&usual], 2 * REST, Short), [0]);
+        books.went(7, 60 * MIB);
+        // The map opens and closes, again and again, and no memory of its own has to be made.
+        books.made(7, 60 * MIB);
+        for _ in 0..5 {
+            map.written(books.now());
+            assert!(looks(&books, &all, &[&usual], 4 * needed(1), Short).is_empty());
+        }
+        // Nearly nothing is left: it goes too, but behind one that never came back, however small.
+        let all = [(7, &map, 60 * MIB), (8, &usual, MIB), (9, &once, MIB)];
+        assert_eq!(looks(&books, &all, &[&usual], 1, Little), [2, 0]);
+    }
+
+    #[test]
     fn the_largest_go_first_and_not_all_at_once() {
         let books = Books::default();
         let old: Vec<Turns> = (0..60).map(|_| Turns::of(vec![1])).collect();
@@ -312,9 +359,9 @@ mod tests {
         all.push((99, &new, MIB));
         old.iter().for_each(|t| t.written(books.now()));
         // One that is larger than the limit goes alone.
-        assert_eq!(looks(&books, &all, &[&new], 2 * REST, true), [41]);
+        assert_eq!(looks(&books, &all, &[&new], 2 * REST, Short), [41]);
         all.remove(41);
-        let next = looks(&books, &all, &[&new], 1, true);
+        let next = looks(&books, &all, &[&new], 1, Short);
         assert_eq!((next[0], next.len()), (7, MOST));
     }
 }

@@ -251,7 +251,9 @@ memory of their own each, so what was used once kept it for good: during play on
 card had 755 MiB more to hold than it could take. `rest.rs` gives that back. `system/memory.rs` keeps which pages of the pool lie where, so that it is known
 which textures share some. One that nothing has used for five seconds, and over whose pages another has been written since, holds nothing any more by
 the engine's own rules: while the card is short of memory (`card::short`) it goes, the largest first, 128 MiB in a quarter of a second at the most.
-Its views show nothing until it is used and made again. One that comes back has to rest twice as long the next time, so that nothing goes to and fro.
+Its views show nothing until it is used and made again. One that came back stays from then on, so that a map or a scope
+does not make its large pictures anew each time it opens (0.4 seconds of a frame). Only with less than 256 MiB left (`card::tight`) it goes once
+more, behind those that never came back, and has to rest twice as long each time.
 The log's line about textures says how much rests, what went and what came back. The idea is from Tequila's `coldtargets.rs` (GPL-3.0-or-later).
 
 What the card is short of after that is taken from the textures of the game's files: `system/pool_size.rs` lowers what the engine aims for there, down to

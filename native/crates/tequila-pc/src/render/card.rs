@@ -97,6 +97,9 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// With less than this it is nearly used up: soon Windows puts some of it away, and what a frame needs comes back over the bus.
+const TIGHT: u64 = 256 << 20;
+static IS_TIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Until when it counts as short whatever Windows says, for memory was refused ([`again`]).
 static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -107,6 +110,7 @@ pub(super) fn look() {
     let memory = memory_used();
     let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
     IS_SHORT.store(short, Relaxed);
+    IS_TIGHT.store(refused || memory.is_some_and(|[used, room]| used + TIGHT > room), Relaxed);
     if let Some([used, room]) = memory {
         crate::system::pool_size::whole_card(used, room);
     }
@@ -128,6 +132,7 @@ pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give:
     }
     *REFUSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + KEPT);
     IS_SHORT.store(true, Relaxed);
+    IS_TIGHT.store(true, Relaxed);
     give();
     let second = make();
     if SAID.fetch_add(1, Relaxed) < 8 {
@@ -140,6 +145,11 @@ pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give:
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
+}
+
+/// Whether it is nearly used up, or some was refused lately: then what may be wanted again goes as well.
+pub(super) fn tight() -> bool {
+    IS_TIGHT.load(Relaxed)
 }
 
 /// What is kept for so long with nothing in it is not wanted any more.

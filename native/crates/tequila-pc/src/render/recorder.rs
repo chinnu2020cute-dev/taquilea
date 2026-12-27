@@ -493,7 +493,7 @@ impl Renderer {
         self.kept.frame();
         self.uploads.frame();
         self.space.frame();
-        self.textures.let_rest(super::card::short());
+        self.textures.let_rest(super::rest::Left::now());
         self.textures.frame();
         self.views.frame();
         self.rays.frame();

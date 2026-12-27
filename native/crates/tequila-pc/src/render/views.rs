@@ -2130,7 +2130,7 @@ mod tests {
             for _ in 0..200 {
                 drop(textures.of(second, &target));
                 textures.rest.hurry();
-                textures.let_rest(short);
+                textures.let_rest(if short { super::super::rest::Left::Short } else { super::super::rest::Left::Enough });
             }
         };
         look(false);

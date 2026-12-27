@@ -22,7 +22,7 @@ use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, Name, Way, What};
-use super::rest::{Books, Turns};
+use super::rest::{Books, Left, Turns};
 use super::slow::{self, On};
 use super::space::{Space, Wants};
 use crate::d3d::err;
@@ -1153,7 +1153,7 @@ impl Textures {
 
     /// The card's memory is short: textures of the engine's pool go whose turn is long over ([`rest`]), some at a time. Whatever is done with one next
     /// makes it anew, as the first time.
-    pub(crate) fn let_rest(&self, short: bool) {
+    pub(crate) fn let_rest(&self, left: Left) {
         if !self.rest.is_due() {
             return;
         }
@@ -1161,7 +1161,7 @@ impl Textures {
             let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
             all.iter().filter(|(_, t)| t.in_place.is_none() && !t.turns.pages().is_empty()).map(|(&o, t)| (o, t.clone())).collect()
         };
-        let these = self.rest.look(all.iter().map(|(o, t)| (*o, &t.turns, t.held_bytes())), short);
+        let these = self.rest.look(all.iter().map(|(o, t)| (*o, &t.turns, t.held_bytes())), left);
         if these.is_empty() {
             return;
         }
