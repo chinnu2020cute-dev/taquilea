@@ -138,6 +138,7 @@ fn max_rt_only_marks_effective_changes_until_reverted_or_reloaded() {
 
 #[test]
 fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
+    use crate::panels::notice::take_brief;
     use tequila_input::pad_camera::{Bind, binding};
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let folder = folder("pad-camera");
@@ -171,18 +172,35 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
             crate::panels::asked(tequila_input::Asked::FirstPersonSession);
             assert_eq!(crate::engine::first_person::on(), on);
             assert_eq!(pick("first_person"), Some(usize::from(on)));
+            assert_eq!(take_brief().as_deref(), Some(if on { "First person" } else { "Third person" }));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
         }
     }
+    // Turn off just the message and reload the file before using both shortcuts.
+    press(&mut menu, menu::DOWN);
+    assert_eq!(menu.rows()[menu.cursor[menu.page]], "camera_notice");
+    press(&mut menu, menu::CONFIRM);
+    press(&mut menu, menu::RIGHT);
+    press(&mut menu, menu::CONFIRM);
+    assert_eq!(pick("camera_notice"), Some(0));
+    if pictures().is_some() {
+        overlay::show(menu.panel(""));
+        seen("f10-camera-notice-off", [1600, 900]);
+        overlay::hide();
+    }
     press(&mut menu, f1::TOGGLE);
+    settings::load(file.clone());
+    assert_eq!(pick("camera_notice"), Some(0));
 
     // F7 saves asynchronously. A pad toggle before its writer finishes must
     // change the live view without changing the value F7 asked it to save.
     let writer = settings::hold_writes();
     settings::change_first_person();
     assert!(crate::engine::first_person::on());
+    assert_eq!(take_brief(), None);
     crate::panels::asked(tequila_input::Asked::FirstPersonSession);
     assert!(!crate::engine::first_person::on());
+    assert_eq!(take_brief(), None);
     assert_eq!(pick("first_person"), Some(0));
     drop(writer);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);

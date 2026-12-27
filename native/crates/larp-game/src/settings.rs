@@ -139,6 +139,7 @@ pub enum Target {
 pub enum Ours {
     /// Session camera shortcut, independent of the saved camera mode.
     PadFirstPerson,
+    CameraNotice,
     /// The card to draw with, by its place in the list of them (1 to 4).
     Adapter,
     /// Every frame of the world stays for so many refreshes of the screen: 0 off, -1 as few as it keeps up with.
@@ -286,7 +287,7 @@ impl Ours {
             Ours::PadFirstPerson => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
-            Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
+            Ours::CameraNotice | Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
             Ours::AspectRatio => "16:9",
             Ours::PreloadWorkers => "auto",
             Ours::HdrBrightness => "1.00x",
@@ -1866,6 +1867,15 @@ pub const SETTINGS: &[Setting] = &[
         &[c("off", 0.0), c("square_dpad_down", 1.0), c("stick_clicks", 2.0), c("steam_grip", 3.0)],
         When::Now,
         Some("LARP_PAD_FIRST_PERSON"),
+    ),
+    ours(
+        "camera_notice",
+        "Camera switch notice",
+        "Show First person or Third person when switching views with F7 or the controller shortcut.",
+        Ours::CameraNotice,
+        SWITCH,
+        When::Now,
+        None,
     ),
 ];
 

@@ -520,7 +520,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
-        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling => {}
+        Ours::CameraNotice | Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling => {}
     }
 }
 
@@ -687,6 +687,12 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     Ok((s.path.clone(), def))
 }
 
+fn camera_notice(on: bool) {
+    if wanted(Target::Ours(Ours::CameraNotice)) != Some(0.0) {
+        crate::panels::brief(if on { "First person" } else { "Third person" });
+    }
+}
+
 /// LMB v0.9.0 settings/store.rs (GPL-3.0-or-later). The shortcut is saved
 /// separately. A camera change from it must never rewrite the startup view.
 pub(crate) fn first_person_session() {
@@ -702,14 +708,14 @@ pub(crate) fn first_person_session() {
         tell(o);
         on
     };
-    crate::panels::brief(if on { "First person" } else { "Third person" });
+    camera_notice(on);
 }
 
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
 pub fn change_first_person() {
     let on = !engine::first_person::on();
     engine::first_person::set(on);
-    crate::panels::brief(if on { "First person" } else { "Third person" });
+    camera_notice(on);
     let path = state().as_mut().and_then(|s| {
         let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
         o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
