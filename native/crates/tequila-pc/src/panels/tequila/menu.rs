@@ -82,7 +82,7 @@ pub(super) struct Menu {
 fn page_of(def: &Setting) -> usize {
     use larp_game::settings::Page;
     match def.key {
-        "pad_first_person" => return HDR_FX_PAGE,
+        "pad_first_person" | "camera_notice" => return HDR_FX_PAGE,
         "rr_preset" => return PICTURE_PAGE,
         "exposure" | "hdr_brightness_multiplier" | "hdr_peak_nits" => return HDR_FX_PAGE,
         _ => {}
@@ -105,7 +105,14 @@ fn page_of(def: &Setting) -> usize {
 /// The options on a page. (Those that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
-    for (key, after) in [("pad_first_person", "first_person"), ("rr_preset", "beer_rr"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
+    for (key, after) in [
+        ("pad_first_person", "first_person"),
+        ("camera_notice", "pad_first_person"),
+        ("rr_preset", "beer_rr"),
+        ("exposure", "hdr_paper_white"),
+        ("hdr_brightness_multiplier", "exposure"),
+        ("hdr_peak_nits", "hdr_brightness_multiplier"),
+    ] {
         let at = |key: &str| all.iter().position(|o| o.def.key == key);
         if let (Some(from), Some(_)) = (at(key), at(after)) {
             let one = all.remove(from);

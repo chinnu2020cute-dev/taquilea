@@ -112,6 +112,9 @@ Open **F10**, go to **HDR & FX** and confirm a **First-person shortcut** to use 
 | `steam_grip` | Upper right grip on an SDL Steam controller |
 
 The shortcut changes the view for the current session. F7 still saves the view. Both use the same first-person FOV setting.
+
+To hide the “First person” and “Third person” messages for both shortcuts, turn off **Camera switch notice** in F10 next to **First-person shortcut** (`camera_notice = off`). The messages are on by default.
+
 A fully held trigger reserves the two button combinations for gameplay. After Square/X and Down toggle the view, both buttons must be released before either can act again.
 
 **The effects** (`engine/effects.rs`) are left out at their source, so that no work is done for them and no program of the game's is another one:
