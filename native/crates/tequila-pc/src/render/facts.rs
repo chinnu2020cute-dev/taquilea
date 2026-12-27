@@ -39,6 +39,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         pools: [kept.files, kept.drawn, kept.buffers, kept.rays],
         free: kept.free,
         memory_target: memory.and_then(|[[budget, _], _]| limit::target(budget, limit::of(budget), limit::beside())),
+        pressure_level: card::pressure_level(),
         card_memory: super::card_memory(),
         card: super::card_name().unwrap_or_default(),
         pipelines: hooks::pipelines(),

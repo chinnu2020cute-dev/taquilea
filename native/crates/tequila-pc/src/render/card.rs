@@ -100,6 +100,87 @@ static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// Until when it counts as short whatever Windows says, for memory was refused ([`again`]).
 static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
+static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure::NEW);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pressure {
+    level: u32,
+    hot: u32,
+    calm: u32,
+    bounces: u32,
+    since_lower: u32,
+}
+
+impl Pressure {
+    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    const RAISE: u32 = 8;
+    const OVER_RAISE: u32 = 2;
+    const LOWER: u32 = 150;
+    const BOUNCE: u32 = 300;
+    const MOST_BOUNCES: u32 = 3;
+
+    fn floor(memory: Option<[u64; 2]>, refused: bool) -> u32 {
+        if refused {
+            return 4;
+        }
+        let Some([used, room]) = memory.filter(|&[_, r]| r > 0) else {
+            return 0;
+        };
+        if used > room {
+            return 4;
+        }
+        if used + (128 << 20) >= room {
+            3
+        } else if used + (256 << 20) >= room {
+            2
+        } else if used + (384 << 20) >= room {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn step(&mut self, memory: Option<[u64; 2]>, refused: bool) -> Option<u32> {
+        self.since_lower = self.since_lower.saturating_add(1);
+        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(Self::BOUNCE) {
+            self.bounces = self.bounces.saturating_sub(1);
+        }
+        let floor = Self::floor(memory, refused);
+        let over = floor == 4;
+        if self.level < floor {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot >= if over { Self::OVER_RAISE } else { Self::RAISE } {
+                self.hot = 0;
+                if self.since_lower < Self::BOUNCE {
+                    self.bounces = (self.bounces + 1).min(Self::MOST_BOUNCES);
+                    self.since_lower = u32::MAX;
+                }
+                self.level = if over { (self.level + 1).max(3) } else { self.level + 1 };
+                return Some(self.level);
+            }
+            return None;
+        }
+        self.hot = 0;
+        let has_room = memory.is_some_and(|[used, room]| used + (512 << 20) < room);
+        if self.level == floor || (self.level >= 3 && !has_room) {
+            self.calm = 0;
+            return None;
+        }
+        self.calm += 1;
+        if self.level > 0 && self.calm >= Self::LOWER << self.bounces {
+            self.calm = 0;
+            self.level -= 1;
+            self.since_lower = 0;
+            return Some(self.level);
+        }
+        None
+    }
+}
+
+pub(super) fn pressure_level() -> u32 {
+    crate::engine::pressure()
+}
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
@@ -108,6 +189,11 @@ pub(super) fn look() {
     let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
     IS_SHORT.store(short, Relaxed);
     super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
+    if let Some(level) = PRESSURE.lock().unwrap_or_else(PoisonError::into_inner).step(memory, refused) {
+        crate::engine::set_pressure(level);
+        let mem = memory.map_or(String::new(), |[used, room]| format!(" ({} of {} MiB)", used >> 20, room >> 20));
+        tracing::info!("PC renderer: texture distance pressure level {level}{mem}");
+    }
 }
 
 /// Makes something that takes memory of the card's. If there is none to be had, `give` gives back what nobody uses, all others give back theirs in the
@@ -407,5 +493,32 @@ mod tests {
         let all = cards().unwrap();
         let enough = all.iter().any(|(card, _)| device_of(card).is_ok_and(|device| Can::of(&device, cvv::has(&device)).lacks().is_empty()));
         assert!(enough, "{:?}", all.iter().map(|(card, _)| device_of(card).map(|d| Can::of(&d, cvv::has(&d)))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pressure_steps_up_on_tight_vram_and_recovers_with_room() {
+        const MIB: u64 = 1 << 20;
+        let room = 7_131 * MIB;
+        let mut p = Pressure::NEW;
+        for _ in 0..Pressure::RAISE {
+            p.step(Some([6_800 * MIB, room]), false);
+        }
+        assert_eq!(p.level, 1);
+        for _ in 0..Pressure::OVER_RAISE {
+            p.step(Some([7_200 * MIB, room]), false);
+        }
+        assert_eq!(p.level, 3);
+        for _ in 0..Pressure::OVER_RAISE {
+            p.step(Some([7_200 * MIB, room]), false);
+        }
+        assert_eq!(p.level, 4);
+        for _ in 0..Pressure::LOWER {
+            p.step(Some([6_700 * MIB, room]), false);
+        }
+        assert_eq!(p.level, 4);
+        for _ in 0..Pressure::LOWER {
+            p.step(Some([6_500 * MIB, room]), false);
+        }
+        assert_eq!(p.level, 3);
     }
 }

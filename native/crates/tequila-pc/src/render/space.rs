@@ -65,13 +65,15 @@ pub(crate) const GRANULE: u64 = 64 << 10;
 const PER: u64 = STEP / GRANULE;
 /// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
 /// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-const HEAP: u64 = 4 << 20;
+const HEAP: u64 = 1 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
+const LOW_SHORT: usize = (8 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = 12;
+const SPARE_SHORT: usize = 2;
 /// The first buffers use about 892 MiB here, over 400 MiB in one frame. Count heaps already taken towards that, too.
 const FIRST_HEAPS: u64 = (832 << 20) / HEAP;
 
@@ -1090,7 +1092,8 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let low = if card::short() { LOW_SHORT } else { LOW };
+            let to_do = b.free.len() < low || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1123,7 +1126,7 @@ impl Space {
         let c = &self.counts;
         while first_heaps(c.ahead.load(Relaxed) + c.at_once.load(Relaxed), self.frames(), super::frames::world_drawn(), card::short()) {
             // Check the player's limit as well as the current budget every 64 MiB. Leave small or busy cards to the ordinary worker.
-            if ahead % 16 == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
+            if ahead % 8 == 0 && !card::memory_used().is_some_and(|[used, room]| room >= (10 << 30) && room.saturating_sub(used) >= 6 << 30) {
                 break;
             }
             let Ok(heap) = self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) else { break };
@@ -1141,8 +1144,9 @@ impl Space {
     fn round(&self, wait: bool) -> Result<bool, String> {
         let (gone, more) = {
             let mut b = self.lock();
+            let low = if card::short() { LOW_SHORT } else { LOW };
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b), b.free.len() < low);
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1193,9 +1197,10 @@ impl Space {
 
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
     fn heaps_go(&self, b: &mut Backing, now: u64) {
+        let kept = if card::short() { 60 } else { KEPT };
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         while let Some(&(since, n, at)) = b.empty.front()
-            && (since + KEPT <= now || card::is_done_with(at))
+            && (since + kept <= now || card::is_done_with(at))
         {
             b.empty.pop_front();
             let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
@@ -1203,7 +1208,8 @@ impl Space {
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
+            let spare = if card::short() { SPARE_SHORT } else { SPARE };
+            if b.heaps.iter().filter(|t| idle(t)).count() <= spare {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1285,7 +1291,8 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        let low = if card::short() { LOW_SHORT } else { LOW };
+        if b.free.len() < low && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);

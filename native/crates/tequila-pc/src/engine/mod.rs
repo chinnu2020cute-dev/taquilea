@@ -65,6 +65,7 @@ mod weathers;
 pub mod wide;
 
 pub use small::leave_out_levels;
+pub(crate) use small::{pressure, set_pressure};
 
 /// Optional retail fixes apply by default. Explicit switch values use the same
 /// vocabulary and diagnostics as the rest of Native.
