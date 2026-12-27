@@ -417,7 +417,7 @@ fn drawn_on(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, whi
     }
 }
 
-const PLAIN: Wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: true };
+const PLAIN: Wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: true, zone: 1.0 };
 
 /// The radar's corner gets smaller, larger or goes to the edge; the rest of the interface stays where it is.
 #[test]
@@ -454,6 +454,15 @@ fn the_radar_has_a_size_and_a_place_of_its_own() {
     // No radar: a menu may have something there.
     let shot = look(&under, PLANE, || Wanted { scale: 1.5, radar: false, ..PLAIN });
     assert_eq!(count(&shot, RADAR), 40);
+    // In a narrow zone the radar is further in, x 18..26, and gets half as large from the zone's corner: x 17..21, y 32.5..35.
+    let inside = texture(&gpu, &textures, 0x400, PLANE, 28, |x, y| if (18..26).contains(&x) && (29..34).contains(&y) { RADAR } else { interface(x + 64, y) });
+    pass.wanted = || Wanted { scale: 0.5, zone: 0.5, ..PLAIN };
+    let shot = drawn(&gpu, &mut pass, PLANE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under, false, Some(&inside));
+    assert_eq!((at(&shot, 17, 34), at(&shot, 22, 33), at(&shot, 24, 31), at(&shot, 9, 34)), (RADAR, 0xff00_0000, 0xff00_0000, 0xff00_0000));
+    let mut look = |under: &Tex, size: [u32; 2], wanted: fn() -> Wanted| {
+        pass.wanted = wanted;
+        drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, under, false, Some(&over))
+    };
     // On a wider picture the interface keeps its shape in the middle, and the radar goes to the edge if it is to.
     let shot = look(&wide, [64, 24], || PLAIN);
     assert_eq!((at(&shot, 14, 21), at(&shot, 4, 21), at(&shot, 50, 2), at(&shot, 60, 2)), (RADAR, 0xff00_0000, REST, 0xff00_0000));

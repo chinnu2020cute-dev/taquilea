@@ -31,6 +31,8 @@ cbuffer C : register(b0) {
     float3 tint;
     // The brightest the screen gets, in nits. For RENODX.
     float peak_nits;
+    // Where the radar and what belongs to it are in the interface, from and to, as parts of its width (`Wanted::across`).
+    float2 across;
 };
 SamplerState stretch : register(s0);
 
@@ -78,11 +80,11 @@ float4 back(float4 c) {
     return float4(pow(saturate(l), 1.0 / 2.2) * covers, covers);
 }
 
-// The radar and what belongs to it lie in this corner of the interface: left of the one, below the other.
-static const float2 CORNER = float2(0.2, 0.76);
+// The radar and what belongs to it lie below this in the interface.
+static const float BELOW = 0.76;
 
 bool in_corner(float2 p) {
-    return p.x >= 0.0 && p.x < CORNER.x && p.y > CORNER.y;
+    return p.x >= across.x && p.x < across.y && p.y > BELOW;
 }
 
 // The interface at a place of the picture (0 to 1).
@@ -95,7 +97,7 @@ float4 interface_at(Texture2D<float4> laid, float2 p) {
         if (in_corner(own))
             c = 0.0;
         float2 by = 1.0 / float2(fit * radar, radar);
-        float2 from = float2((p.x - edge) * by.x, 1.0 - (1.0 - p.y) * by.y);
+        float2 from = float2(across.x + (p.x - edge - across.x * fit) * by.x, 1.0 - (1.0 - p.y) * by.y);
         if (in_corner(from)) {
             // (Smaller than it was drawn: a texel for each quarter of the pixel.)
             float2 q = 0.25 * by / size;

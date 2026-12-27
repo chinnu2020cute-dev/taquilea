@@ -881,7 +881,7 @@ mod tests {
     fn direct_tag_requires_the_same_native_sdr_picture() {
         let size = [1920, 1080];
         let canvas = Canvas { size, picture: size, at: [0; 2] };
-        let wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: false };
+        let wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: false, zone: 1.0 };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1920, Height: 1080, MipLevels: 1, DepthOrArraySize: 1,

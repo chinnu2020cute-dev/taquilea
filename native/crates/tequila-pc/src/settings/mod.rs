@@ -709,8 +709,8 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// It changes nothing in a picture of this size.
 fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     match target {
-        // (The interface is as wide as such a picture.)
-        Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
+        // (The interface is as wide as such a picture, and as any other that it is laid out for: the radar is as far out as it can be.)
+        Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16 || engine::wide::plane().is_some(),
         // (It has no picture of its own then: [`interface`].)
         Target::HudScale => (width, height) == (3840, 2160) && !engine::budget::apart(),
         _ => false,
@@ -1266,7 +1266,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
                 false
             });
             engine::budget::fit(base, w, h)?;
-            if !wide {
+            if wide {
+                engine::hud_width::install(base, w, h);
+            } else {
                 engine::shapes::fit(base, w, h)?;
             }
             crate::render::canvas::set_smaller(smaller);
