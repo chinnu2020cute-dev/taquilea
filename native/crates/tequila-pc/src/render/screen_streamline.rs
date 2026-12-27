@@ -193,6 +193,9 @@ pub(super) struct Through {
     bare: Option<ID3D12Resource>,
     /// Where its view lies.
     view: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// A separate render target in the exact coordinates of the HUD-less picture.
+    coverage: Option<ID3D12Resource>,
+    coverage_view: D3D12_CPU_DESCRIPTOR_HANDLE,
     /// The engine's picture in a texture of ours, for Frame Warp to turn.
     own: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     flow: Flow,
@@ -204,6 +207,8 @@ pub(super) struct Turn {
     pub(super) number: u64,
     count: u32,
     does: Does,
+    /// Both the HUD-less image and its UI mask were accepted for this frame.
+    recompose: bool,
     /// What pictures are made of, and the frame's camera; none: Streamline hears nothing of the frame.
     frame: Option<(Inputs, View)>,
     earlier: Option<View>,
@@ -231,6 +236,10 @@ pub(super) struct Record<'a> {
     pub(super) warp: &'a mut warp::Warp,
     /// The engine's, or what neural rendering made of it.
     pub(super) picture: Part<'a>,
+    pub(super) ui: Option<Part<'a>>,
+    pub(super) panes: &'a [Arc<Pane>],
+    pub(super) sheets: &'a mut Vec<Sheet>,
+    pub(super) done: u64,
     pub(super) size: [u32; 2],
     pub(super) canvas: Canvas,
     /// The window's.
@@ -270,16 +279,16 @@ pub(super) fn unsynced() -> bool {
 }
 
 impl Through {
-    /// `view`: a place for one in the heap of the window's.
-    pub(super) fn new(view: D3D12_CPU_DESCRIPTOR_HANDLE) -> Through {
+    /// Dedicated render-target views for the HUD-less image and its mask.
+    pub(super) fn new(view: D3D12_CPU_DESCRIPTOR_HANDLE, coverage_view: D3D12_CPU_DESCRIPTOR_HANDLE) -> Through {
         streamline::window_is(true);
-        Through { bare: None, view, own: None, flow: Flow { waits: 1, ..Flow::default() } }
+        Through { bare: None, view, coverage: None, coverage_view, own: None, flow: Flow { waits: 1, ..Flow::default() } }
     }
 
     /// The buffers are about to be others, and the card is through with all of it.
     pub(super) fn changes(&mut self) {
         streamline::resizing();
-        (self.bare, self.own) = (None, None);
+        (self.bare, self.own, self.coverage) = (None, None, None);
         // (The next present is told no more than that. It has nothing before it.)
         self.flow = Flow { asked: self.flow.asked, frees: self.flow.frees, waits: 1, ..Flow::default() };
     }
@@ -294,14 +303,14 @@ impl Through {
         if self.flow.asked != asked {
             self.flow = Flow { asked, waits: self.flow.waits, ..Flow::default() };
             if !asked {
-                streamline::dlssg(false, 1);
+                streamline::dlssg(false, 1, false);
                 generate::let_go();
                 self.flow.frees = THROUGH;
             }
         } else if self.flow.frees > 0 {
             self.flow.frees -= 1;
             if self.flow.frees == 0 {
-                (self.bare, self.own) = (None, None);
+                (self.bare, self.own, self.coverage) = (None, None, None);
                 streamline::free();
             }
         }
@@ -330,7 +339,7 @@ impl Through {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("frame generation: a frame has no number of Reflex's: Streamline makes nothing of such ones"));
         }
-        Turn { number, count, does, frame: frame.filter(|_| number != 0), earlier }
+        Turn { number, count, does, recompose: false, frame: frame.filter(|_| number != 0), earlier }
     }
 
     /// Tells Streamline of a frame that [`Turn::tells`], in the list that shows it, before the window's buffer is drawn into. What is shown in the place of
@@ -340,7 +349,7 @@ impl Through {
     /// As [`Pass::draw`].
     pub(super) unsafe fn records(&mut self, turn: &mut Turn, with: Record) -> Option<ID3D12Resource> {
         let (inputs, view) = turn.frame.as_ref()?;
-        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps } = with;
+        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, ui, panes, sheets, done } = with;
         let reset = inputs.said.reset || turn.earlier.is_none();
         // The picture is turned before others are made of it, and Streamline is told how. (With black beside it nobody has said what part of the window such
         // a field is of.)
@@ -375,18 +384,41 @@ impl Through {
                 let drawn = pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid);
                 barrier(list, &bare, Use::Target, Use::Home);
                 drawn?;
+                // Adapt Classic's record_cover to the native HUD transform.
+                // Keep tagging a zero mask across empty frames to avoid recreating DLSS-G.
+                let coverage = if streamline::wants_coverage() && white <= 0.0 && (ui.is_some() || self.coverage.is_some()) {
+                    self.coverage(device, canvas.size).and_then(|mask| {
+                        let masked = Laid { under: laid.under, over: ui, white, shines: None };
+                        keeps.push(Box::new(mask.clone()));
+                        barrier(list, &mask, Use::Home, Use::Target);
+                        let drew = pass.draw(device, list, n as u32, self.coverage_view, canvas, size, DXGI_FORMAT_R8_UNORM, &masked)
+                            .and_then(|()| {
+                                for pane in panes {
+                                    let sheet = Sheet::of(sheets, device, pane, done)?;
+                                    pass.lay(device, list, DXGI_FORMAT_R8_UNORM, pane, sheet, 0.0)?;
+                                }
+                                Ok(())
+                            });
+                        barrier(list, &mask, Use::Target, Use::Home);
+                        drew.map(|()| mask)
+                    }).inspect_err(|why| streamline::skip_coverage(why)).ok()
+                } else {
+                    None
+                };
                 let copies = &inputs.copies;
                 let within = part(canvas.at, canvas.picture);
                 let tags = Tags {
                     depth: Tag { texture: &copies.depth, extent: part([0; 2], inputs.said.render) },
                     vectors: Tag { texture: &copies.vectors, extent: part([0; 2], inputs.said.vectors_size) },
                     hudless: Some(Tag { texture: &bare, extent: within }),
+                    ui_alpha: coverage.as_ref().map(|mask| Tag { texture: mask, extent: within }),
                     distortion: field.as_ref().map(|field| Tag { texture: &field.texture, extent: part([0; 2], field.size) }),
                     window: (canvas.picture != canvas.size).then_some(within),
                 };
                 let told = streamline::tag(turn.number, list, &tags);
                 keeps.push(Box::new((copies.clone(), bare.clone())));
-                if told { Ok(()) } else { Err("what the pictures are made of".into()) }
+                turn.recompose = told.ok_or("what the pictures are made of")?;
+                Ok(())
             }
         });
         keeps.push(Box::new(own.clone()));
@@ -404,15 +436,15 @@ impl Through {
     /// Behind the frame's list, right before its present: how many pictures are made with it. None: they are not asked for.
     pub(super) fn asks(&mut self, turn: Option<&mut Turn>) {
         let Some(turn) = turn else {
-            streamline::dlssg(false, 1);
+            streamline::dlssg(false, 1, false);
             self.flow.waits = 0;
             return;
         };
         let taken = match turn.does {
             Does::Makes => {
-                let count = streamline::dlssg(true, turn.count);
+                let count = streamline::dlssg(true, turn.count, turn.recompose);
                 if count.is_none() {
-                    streamline::dlssg(false, turn.count);
+                    streamline::dlssg(false, turn.count, false);
                 }
                 count.inspect(|&count| turn.count = count).is_some()
             }
@@ -427,7 +459,7 @@ impl Through {
                 taken
             }
             Does::Alone(_) => {
-                streamline::dlssg(false, turn.count.max(1));
+                streamline::dlssg(false, turn.count.max(1), false);
                 true
             }
         };
@@ -488,6 +520,18 @@ impl Through {
             tracing::info!("{line}");
         }
         generated
+    }
+
+    fn coverage(&mut self, device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, String> {
+        if let Some(mask) = &self.coverage {
+            return Ok(mask.clone());
+        }
+        let desc = generate::plain(size, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let mask = generate::texture(device, &desc)?;
+        // SAFETY: dedicated RTV slot, discarded only after the queue is idle.
+        unsafe { device.CreateRenderTargetView(&mask, None, self.coverage_view) };
+        self.coverage = Some(mask.clone());
+        Ok(mask)
     }
 
     /// The texture for what the window shows without what lies over the picture.

@@ -706,6 +706,11 @@ draws a triangle into the next buffer of the window: the engine's picture, its i
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
 
+**UI recomposition with Streamline.** Set `LARP_FG_UI_ALPHA=1` to try it with DLSS Frame Generation on an SDR screen. Native draws the interface's
+coverage into an R8 texture using the same coordinates as the final image, including radar scaling. Streamline receives the mask and the picture without
+the interface together. This can help keep subtitle edges stable over moving scenery. Text already drawn into the scene cannot be separated this way.
+The extra pass is off by default on Native Streamline. If the runtime rejects the option, Native retries the same multiplier without recomposition.
+
 With generated pictures, with neural rendering beside the engine's frame, with Ray Reconstruction (see below) and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
 (`LARP_PRESENT_QUEUE`; `0`: never, `1`: always). A present waits for all its queue was given earlier; on the engine's a generated picture would wait for a good part
 of the next frame. With Frame Warp alone it has none: the engine's queue would wait for it between two frames, 0.2 ms at 4K. Fences keep the order: the window's list comes after the engine's picture is finished, and the engine goes on with that picture after the list.
