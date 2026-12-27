@@ -42,6 +42,7 @@ const RESERVE: u64 = 1 << 30;
 const KEPT_RESERVE_MAX: u64 = 2 << 30;
 /// Default caps on unused textures kept for reuse (`LARP_KEPT_MIPS_MB` overrides).
 const KEPT_CAP_SMALL: u64 = 256 << 20;
+const KEPT_FLOOR: u64 = 32 << 20;
 const KEPT_CAP_MIDDLE: u64 = 768 << 20;
 const KEPT_CAP_LARGE: u64 = 1536 << 20;
 /// The same if Windows does not say how much there is: bytes of such textures.
@@ -67,7 +68,8 @@ fn kept_most(budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, man
     let cap = kept_ceiling(budget.map(|(b, _)| b), manual_mb);
     let room = budget.map_or(UNTOLD, |(budget, used)| {
         let others = used.saturating_sub(spare + kept);
-        budget.saturating_sub(kept_reserve(budget)).saturating_sub(others).saturating_sub(beside)
+        let free = budget.saturating_sub(kept_reserve(budget)).saturating_sub(others).saturating_sub(beside);
+        if used + (512 << 20) <= budget && beside == 0 { free.max(KEPT_FLOOR) } else { free }
     });
     room.min(cap)
 }
@@ -270,16 +272,20 @@ struct Stored {
 struct Store {
     named: HashMap<Name, Stored>,
     /// Those nobody has, the one that was let go first in front.
-    kept: BTreeMap<u64, Name>,
+    kept: BTreeMap<(u32, u64), Name>,
     kept_bytes: u64,
     times: u64,
 }
 
 impl Store {
+    fn keep_key(name: Name, since: u64) -> (u32, u64) {
+        (u32::MAX - name.first, since)
+    }
+
     fn find(&mut self, name: Name, key: &Key) -> Option<Arc<Tex>> {
         let s = self.named.get_mut(&name).filter(|s| s.key == *key)?;
         if s.users == 0 {
-            self.kept.remove(&s.since);
+            self.kept.remove(&Self::keep_key(name, s.since));
             self.kept_bytes -= s.bytes;
         }
         s.users += 1;
@@ -292,7 +298,7 @@ impl Store {
             if s.users > 0 {
                 return false;
             }
-            self.kept.remove(&s.since);
+            self.kept.remove(&Self::keep_key(name, s.since));
             self.kept_bytes -= s.bytes;
         }
         self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
@@ -306,7 +312,7 @@ impl Store {
         if s.users == 0 {
             self.times += 1;
             (s.since, s.bytes) = (self.times, tex.bytes());
-            self.kept.insert(s.since, name);
+            self.kept.insert(Self::keep_key(name, s.since), name);
             self.kept_bytes += s.bytes;
         }
     }

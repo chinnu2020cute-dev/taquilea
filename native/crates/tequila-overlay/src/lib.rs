@@ -41,6 +41,7 @@ pub struct Now {
     pub free: u64,
     /// The texture spill threshold or a lower user limit, in bytes.
     pub memory_target: Option<u64>,
+    pub pressure_level: u32,
     /// All the card has, and its name.
     pub card_memory: u64,
     pub card: String,
@@ -259,7 +260,7 @@ mod cardmem {
 
     /// (Textures are not thinned out here for want of room.)
     pub fn pressure_level() -> u32 {
-        0
+        crate::of(|n| n.pressure_level)
     }
 }
 

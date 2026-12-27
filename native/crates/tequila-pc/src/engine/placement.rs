@@ -115,7 +115,7 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
     // One large enough by itself, of several alike; else all of them.
     let enough = |mask: u64| mask.count_ones() >= CONSOLE_PROCESSORS;
     let one = over.iter().map(|c| c.1 & fast).find(|&mask| enough(mask & allowed));
-    let halved = mode == Mode::Split || mode == Mode::Auto && one.is_none();
+    let halved = mode == Mode::Split || mode == Mode::Auto;
     let whole = match over.first() {
         // (Two of twelve, of which the engine gets one, if the other is there and no other kind.)
         Some(first) if halved && one.is_none() && (fast & allowed & !first.1).count_ones() >= 8 && known & !fast == 0 => first.1 & fast,
@@ -518,7 +518,7 @@ mod tests {
         let (low, high) = (0xFFFF_u64, 0xFFFF_0000_u64);
         let both = [cores(0, 0, 16, 2)];
         let of = |a, b| placed(&both, &[(a, low), (b, high)]);
-        assert_eq!(of(96, 32), Placement { bound: Some(low as usize), recording: None, behind: Some(high as usize), ..Default::default() });
+        assert_eq!(of(96, 32), Placement { bound: Some(low as usize), ours: Some(high as usize), recording: None, behind: Some(high as usize), ..Default::default() });
         assert_eq!(of(32, 96).bound, Some(high as usize));
         assert_eq!(of(32, 32).bound, Some(low as usize));
         assert_eq!(wider(of(96, 32), Some("all")), None, "the other half has a cache of its own");
@@ -643,7 +643,7 @@ mod tests {
             let mut now = GROUP_AFFINITY::default();
             // SAFETY: the calling thread, and room for the answer.
             assert_ne!(unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut now) }, 0);
-            if !cores.is_empty() && let Some(mask) = placement().bound {
+            if !cores.is_empty() && let Some(mask) = placement().ours.or(placement().bound) {
                 assert_eq!(now.Mask, mask);
             }
         })

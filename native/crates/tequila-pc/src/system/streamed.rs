@@ -21,6 +21,7 @@ const LARGE: u64 = 61_442;
 const ORDERS: usize = 21;
 /// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it.
 const KEPT: usize = 256 << 20;
+const KEPT_LOW: usize = 32 << 20;
 /// How often in a row a list may be refused before the thread that asks waits for something to come back, and how long it does. (It asks again at
 /// once, and those who would give something back have to get their turn.)
 const PATIENCE: u32 = 16;
@@ -288,11 +289,12 @@ struct Counts {
 impl Pool {
     fn new(at: usize, bytes: usize, figures: Figures, awaited: fn(usize, usize) -> bool) -> Pool {
         let pages = (bytes / PAGE) as u32;
+        let kept = if super::warm::gib().is_some_and(|g| g <= 16) { KEPT_LOW } else { KEPT };
         Pool {
             at,
             pages,
             free: Free::new(pages),
-            kept: Kept::new(pages, (KEPT / PAGE) as u32),
+            kept: Kept::new(pages, (kept / PAGE) as u32),
             blocks: BTreeMap::new(),
             shared: BTreeMap::new(),
             room: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),

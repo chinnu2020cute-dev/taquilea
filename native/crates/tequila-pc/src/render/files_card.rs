@@ -599,11 +599,20 @@ impl Card {
             if closing == 0
                 && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), HEAP[kind])
                 && (from || limit::ordinary_has(HEAP[kind]))
-                && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == HEAP[kind]).min_by_key(|h| h.used)
             {
-                h.closing = Some(Instant::now());
-                moves.extend(h.of.values().cloned());
-                continue;
+                let near_bytes = |h: &Heap| -> u64 {
+                    h.of.values().filter_map(Weak::upgrade).filter(|t| t.base == 0).map(|t| t.finest).sum()
+                };
+                let picked = if from {
+                    heaps.iter_mut().flatten().filter(|h| h.beside && rested(h) && h.bytes == HEAP[kind]).max_by_key(|h| (near_bytes(h), std::cmp::Reverse(h.used)))
+                } else {
+                    heaps.iter_mut().flatten().filter(|h| !h.beside && rested(h) && h.bytes == HEAP[kind]).min_by_key(|h| (near_bytes(h), h.used))
+                };
+                if let Some(h) = picked {
+                    h.closing = Some(Instant::now());
+                    moves.extend(h.of.values().cloned());
+                    continue;
+                }
             }
             if closing >= if short { 3 } else { 1 } || free < (2 * HEAP[kind]).max(all / if short { 16 } else { 8 }) {
                 continue;

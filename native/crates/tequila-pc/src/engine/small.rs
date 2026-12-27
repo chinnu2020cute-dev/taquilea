@@ -6,10 +6,26 @@ use larp_game::settings::ScreenEffect;
 
 /// So many levels coarser than the engine asks for are the textures of the files.
 static COARSER: AtomicU32 = AtomicU32::new(0);
+static PRESSURE: AtomicU32 = AtomicU32::new(0);
 
 /// The finest `levels` levels of every texture stay in the files, near and far.
 pub fn leave_out_levels(levels: u32) {
     COARSER.store(levels.min(3), Relaxed);
+}
+
+pub(crate) fn set_pressure(level: u32) {
+    PRESSURE.store(level.min(4), Relaxed);
+}
+
+pub(crate) fn pressure() -> u32 {
+    PRESSURE.load(Relaxed)
+}
+
+fn adaptive_drop(level: u32, band: u32) -> u32 {
+    if band >= 2 || level == 0 {
+        return 0;
+    }
+    1
 }
 
 /// In place of the engine's choice of how fine a texture is wanted: 3 (the finest) to 0, one less with every threshold that its distance (squared)
@@ -24,7 +40,9 @@ extern "system" fn level(distance: f32, thresholds: *const f32, count: u32, scal
     };
     // (What cannot be compared counts as reached, as in the engine's.)
     let passed = thresholds.iter().position(|&t| t > distance).unwrap_or(thresholds.len());
-    3u32.saturating_sub(passed as u32).saturating_sub(COARSER.load(Relaxed))
+    let band = 3u32.saturating_sub(passed as u32);
+    let drop = adaptive_drop(PRESSURE.load(Relaxed), band);
+    band.saturating_sub(COARSER.load(Relaxed)).saturating_sub(drop)
 }
 
 /// How far each of three kinds of reflected light reaches, for each quality of it: four numbers a kind, of which the engine divides by the difference
@@ -193,7 +211,18 @@ mod tests {
         assert_eq!(level(5.0, std::ptr::null(), 0, 1.0), 3);
         leave_out_levels(1);
         assert_eq!(levels(1.0), [2, 2, 1, 0, 0, 0]);
+        set_pressure(2);
+        assert_eq!(levels(1.0), [2, 2, 1, 0, 0, 0]);
         leave_out_levels(0);
+        set_pressure(1);
+        assert_eq!(levels(1.0), [3, 3, 2, 0, 0, 0]);
+        set_pressure(2);
+        assert_eq!(levels(1.0), [3, 3, 2, 0, 0, 0]);
+        set_pressure(3);
+        assert_eq!(levels(1.0), [3, 3, 2, 0, 0, 0]);
+        set_pressure(4);
+        assert_eq!(levels(1.0), [3, 3, 2, 0, 0, 0]);
+        set_pressure(0);
     }
 
     #[test]
