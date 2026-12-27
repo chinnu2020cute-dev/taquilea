@@ -29,7 +29,7 @@ const MOST_BYTES: u64 = 128 << 20;
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_REST").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+    *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_TEXTURES_REST").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
 }
 
 /// Where a texture lies in the pool, and in which look's time it was used and written last.

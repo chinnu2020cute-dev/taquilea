@@ -107,7 +107,9 @@ pub(super) fn look() {
     let memory = memory_used();
     let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
     IS_SHORT.store(short, Relaxed);
-    super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
+    if let Some([used, room]) = memory {
+        crate::system::pool_size::whole_card(used, room);
+    }
 }
 
 /// Makes something that takes memory of the card's. If there is none to be had, `give` gives back what nobody uses, all others give back theirs in the

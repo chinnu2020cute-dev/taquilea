@@ -129,7 +129,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 137a | Tuned replacement shaders, translator | same code | `shaders/replace`, `crates/larp-shader`. |
 | 137b | DLSS input cleaning in one pass | there | `render/dlss_inputs.rs` `clean_with`: colour and motion between one pair of barriers. |
 | 140a | Smaller ray tracing memory below 10 GB | there | `render/field.rs`: blocks of 2 MiB on each card, given back after 300 frames without use. |
-| 140b | Idle RR guides, FG copies released | there | `render/rr.rs` `forget_guides`, `generate.rs` `copies_go`. Also RR deferral on small cards: `rr.rs` `no_room`. |
+| 140b | Idle RR guides, FG copies released | there | `render/rr.rs` `forget_guides`, `generate.rs` `copies_go`. |
 | 140c | Idle textures and unused pipelines released | there | `render/files.rs` `trim`, `pipelines.rs` `turn`. `LARP_VRAM_TRIM=0` has no effect natively. |
 | 141a | Launcher VRAM estimate for ultrawide | same code | `launcher/src-tauri/src/hardware.rs`. |
 | 141b | F9 shows fractional VRAM | same code | `crates/larp-gpu/src/overlay/perf.rs`, compiled into `tequila-overlay`. |
@@ -204,7 +204,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 239b | Texheap holes, refusal parking, bind-pool caps, copy slabs | not needed | Pools of the emulation (`texheap.rs`, `cardmem*`, `bufobj.rs`, `copyslab.rs`). |
 | 239c | One retry when memory runs out | there | `render/card.rs` `again`, `LARP_COMMIT_GIVE_BACK`. |
 | 239d | Streaming target on 8-10 GB cards | now there | `system/mod.rs` `small_card`: classic's rule, about 4000 MiB on 8 GB. (It was a third of the card.) |
-| 239e | RR deferral below 9.5 GiB | there | `render/rr.rs` `has_room`, `no_room`; same constants. |
+| 239e | RR deferral below 9.5 GiB | gone from both | Memory is given back instead: `render/rest.rs`, `system/pool_size.rs` `textures`; classic has its pressure levels (`cardmem.rs`). |
 | 240a | NVIDIA-only and Wave32 gating | there | `larp-pack/src/ours.rs` and the card kind (`apps/larp/src/native/card.rs` `kind_of`). |
 | 240b | Parallel BLAS gating | not needed | Classic `larp-gpu/src/perf_flags.rs` `rt_parallel_blas` gates its own deferral. Native records builds in `render/structures.rs`; `LARP_RT_PARALLEL_BLAS` is not read. |
 | 240c | Driver background work, NVIDIA only | there | `render/driver.rs` `leaves_programs` (`LARP_D3D_BG_WORK`). |

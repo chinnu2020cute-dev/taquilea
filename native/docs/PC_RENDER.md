@@ -240,9 +240,22 @@ those of them that have a view for shaders to write. One of the game's files tha
 file's: what is not copied over stays.
 
 A depth texture cannot be written by shaders on a PC. One the engine writes so has a twin for each plane (`Tex::twins`) in a plain format; it is copied
-there before and back behind. The engine's formats 118, 119 and 120 are depth formats that are read as 32-bit, 16-bit and packed ones.
+there before and back behind. A twin is made when shaders first write the texture, not with it: most depth textures never need one. The engine's formats 118, 119 and 120 are depth formats that are read as 32-bit, 16-bit and packed ones.
 (The light classes depend on it: a program writes each block's class into a depth texture, and the lighting's draws test for "equal". Without the
 twin whole blocks of 128 pixels stayed dark.)
+
+### Textures at rest
+
+The engine lays its targets over one another: some 645 of them share the pages of one pool by turns, and whose turn it is is all that counts. Ours have
+memory of their own each, so what was used once kept it for good: during play on a card of 8 GB they grew from 1,393 MiB to 1,872, and at the worst the
+card had 755 MiB more to hold than it could take. `rest.rs` gives that back. `system/memory.rs` keeps which pages of the pool lie where, so that it is known
+which textures share some. One that nothing has used for five seconds, and over whose pages another has been written since, holds nothing any more by
+the engine's own rules: while the card is short of memory (`card::short`) it goes, the largest first, 128 MiB in a quarter of a second at the most.
+Its views show nothing until it is used and made again. One that comes back has to rest twice as long the next time, so that nothing goes to and fro.
+The log's line about textures says how much rests, what went and what came back. The idea is from Tequila's `coldtargets.rs` (GPL-3.0-or-later).
+
+What the card is short of after that is taken from the textures of the game's files: `system/pool_size.rs` lowers what the engine aims for there, down to
+three fifths (`LARP_STREAM_FOLLOWS_CARD`, PC_SYSTEM.md). Ray Reconstruction and Max Ray Tracing are never switched off for want of memory.
 
 ### What the processor reads
 
@@ -1076,7 +1089,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_D3D_BG_WORK=0`, `1`, `fixed` | whether the driver may compile programs anew beside the game: not on NVIDIA's cards, by default. Windows forbids it only on a PC in developer mode (`driver.rs`) |
-| `LARP_RR_FORCE=1` | Ray Reconstruction stays on a card with less than 9.5 GiB for us while pictures are generated or memory is short (`rr.rs`) |
+| `LARP_PC_RENDER_TEXTURES_REST=0` | textures the engine has stopped using keep their memory however short the card is of it ("Textures at rest") |
 | `LARP_AMD_GLASS_PREPASS=1`, `0` | on AMD's cards: the program for the depth of panes of glass is made on all, or on none; by default on RDNA 3 alone (`guard.rs`) |
 | `LARP_FSR_AUTO_EXPOSURE=0`, `LARP_FSR_PRE_EXPOSURE=<number>` | FSR has the engine's exposure alone; and this for what the picture was multiplied with (`fsr.rs`) |
 | `LARP_SWAP_BUFFERS=<2 to 4>` | buffers of the window (3) |

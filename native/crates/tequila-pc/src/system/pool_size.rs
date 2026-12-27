@@ -7,10 +7,13 @@
 //! grows from frame to frame as long as the card has room, and shrinks again when nothing was refused for a while. A card without room makes it shrink
 //! at once, down to the engine's own size.
 //!
+//! On any card the engine is told to stream textures with less detail while the card's memory runs out, before Windows puts away what does not fit
+//! ([`textures`]; `LARP_STREAM_FOLLOWS_CARD=0`: not so).
+//!
 //! From Tequila's `crates/larp-gpu/src/pager.rs` and `apps/larp/src/hooks.rs` (GPL-3.0-or-later), there after larp-more-better v0.6.3, LarpCity's #5691
 //! and VODKA v0.8.1 and v0.9.1. What is told of the card is not: the textures nobody shows, which stay on it only while there is room, do not count.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 const GIB: u64 = 1 << 30;
 /// Cards with less than this keep the engine's own size. (One of 16 GB says 15.6 GiB.)
@@ -127,6 +130,59 @@ pub(super) fn frame(now: u64, used: u64) -> u64 {
     if next > now && short_of_memory() { now } else { next }
 }
 
+// ---- The textures' part --------------------------------------------------------------------------------------------------------------------
+
+/// With less than the first left on the card the engine is to stream textures with less detail, a little less each frame; with more than the second it
+/// gets that back, far more slowly. What lies between is where it settles.
+const TIGHT: u64 = 256 << 20;
+const EASY: u64 = 512 << 20;
+/// The part of its aim it always has, in [`WHOLE`]ths, and the steps down and up in a frame: down to there in a second, up in ten or so.
+const LEAST: u32 = 614;
+const DOWN: u32 = 8;
+const UP: u32 = 1;
+pub(super) const WHOLE: u32 = 1024;
+
+/// What the process has of the card's memory, and what it may have: all of it, and not only what is streamed (0: not yet).
+static ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PART: AtomicU32 = AtomicU32::new(WHOLE);
+static LOWEST: AtomicU32 = AtomicU32::new(WHOLE);
+
+/// So many bytes are on the card, and there is room for so many.
+pub(crate) fn whole_card(used: u64, room: u64) {
+    ALL[0].store(used, Relaxed);
+    ALL[1].store(room, Relaxed);
+}
+
+fn next_part(now: u32, [used, room]: [u64; 2]) -> u32 {
+    if room == 0 {
+        now
+    } else if used + TIGHT > room {
+        now.saturating_sub(DOWN).max(LEAST)
+    } else if used + EASY < room {
+        (now + UP).min(WHOLE)
+    } else {
+        now
+    }
+}
+
+/// A frame is over: how much of what the engine aims for in textures it is to aim for, in [`WHOLE`]ths.
+pub(super) fn textures() -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| on("LARP_STREAM_FOLLOWS_CARD")) {
+        return WHOLE;
+    }
+    let part = next_part(PART.load(Relaxed), [&ALL[0], &ALL[1]].map(|n| n.load(Relaxed)));
+    PART.store(part, Relaxed);
+    LOWEST.fetch_min(part, Relaxed);
+    part
+}
+
+/// That part now, and the least it was since the last time this was asked, in hundredths.
+pub(super) fn parts() -> [u32; 2] {
+    let now = PART.load(Relaxed);
+    [now, LOWEST.swap(now, Relaxed).min(now)].map(|part| part * 100 / WHOLE)
+}
+
 /// Whether the PC itself has little memory left.
 fn short_of_memory() -> bool {
     static SHORT: AtomicBool = AtomicBool::new(false);
@@ -209,6 +265,24 @@ mod tests {
         let full = [14 * GIB, 13 * GIB];
         assert_eq!(next(8 * GIB, 5 * GIB, of, true, 0, full), 8 * GIB - STEP);
         assert_eq!((next(6 * GIB, 5 * GIB, of, true, 0, full), next(7 * GIB, 7 * GIB, of, true, 0, full)), (6 * GIB, 7 * GIB));
+    }
+
+    /// As in a drive on a card of 8 GB, where a new scene brought 810 MiB in ten seconds.
+    #[test]
+    fn textures_make_room_before_the_card_is_full_and_get_it_back_slowly() {
+        let room = 6770u64 << 20;
+        let left = |mib: u64| [room - (mib << 20), room];
+        assert_eq!(next_part(WHOLE, left(300)), WHOLE);
+        assert_eq!(next_part(WHOLE, [0, 0]), WHOLE, "nobody has looked yet");
+        // Too little, or more than there is.
+        assert_eq!((next_part(WHOLE, left(255)), next_part(WHOLE, [room + (700 << 20), room])), (WHOLE - DOWN, WHOLE - DOWN));
+        let frames = |from: u32, to: u32, memory: [u64; 2]| std::iter::successors(Some(from), |&p| Some(next_part(p, memory))).take_while(|&p| p != to).count();
+        assert!(frames(WHOLE, LEAST, left(0)) <= 60, "a second");
+        assert_eq!(next_part(LEAST, left(0)), LEAST);
+        // Where there is enough it stays: neither to nor fro.
+        assert_eq!([256, 400, 512].map(|mib| next_part(800, left(mib))), [800; 3]);
+        assert!((300..600).contains(&frames(LEAST, WHOLE, left(513))));
+        assert_eq!(next_part(WHOLE, left(4000)), WHOLE);
     }
 
     #[test]

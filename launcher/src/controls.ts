@@ -560,7 +560,6 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Player-facing primary Graphics tab fields (in clean player priority order). */
 export const graphicsTabFields: string[] = [
   'console',
-  'beer_rr',
   'display_mode',
   'hdr',
   'aspectRatio',
@@ -645,6 +644,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'dlssPreset',
   'ray_reconstruction',
+  'beer_rr',
   'neural_rendering',
   'neural_rendering_scale',
   'dlssInt8',

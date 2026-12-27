@@ -273,7 +273,10 @@ Memory that came from somewhere else is still opened by its address, no more of 
 with 12, so that a way back does not read the same textures again; while a new scene is refused memory it grows by 32 MiB a frame as long as the card and the
 PC have room, and it shrinks again when it is quiet or the card is full (`pool_size.rs`, from Tequila's `pager.rs`, with its switches
 `LARP_STREAM_POOL_12G=0`, `LARP_STREAM_POOL_16G_CAP=0` and `LARP_STREAM_BUDGET_MB`). The engine counts the free pages in 16 bits with a sign, so its job for
-textures is told of 2 GiB at the most. The log says "streamed memory: a pool of ... MiB in the place of the engine's".
+textures is told of 2 GiB at the most. The engine has a budget for each of ten kinds of streamed things and looks at them anew each time it chooses what
+to let go. With less than 256 MiB left on the card the first of them, which is the textures', is lowered a little each frame, to three fifths of what
+it was at the least; with more than 512 MiB left it rises again, eight times as slowly (`LARP_STREAM_FOLLOWS_CARD=0`: it stays). The log's line about
+streamed memory says what each kind has of its budget. The log says "streamed memory: a pool of ... MiB in the place of the engine's".
 
 **Streamed resources.** The engine asks for a resource's chunks all at once and gives them back when it likes, in pieces if it likes: a chunk
 of 64 KiB may come back as 13 parts of 4 KiB and later 3 more. So the pool counts parts, not chunks. What is under 61,442 bytes shares a page with others

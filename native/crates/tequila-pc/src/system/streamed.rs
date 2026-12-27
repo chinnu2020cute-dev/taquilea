@@ -531,9 +531,15 @@ mod place {
     pub const MOST: usize = 0x75D_DB98;
     pub const BUDGET: usize = 0x9C3_E060;
     pub const STARVED: usize = 0x98D_26D0;
-    /// The budgets of ten kinds of things.
+    /// The budgets of ten kinds of things, and how much each has. The first are the textures of the files, on the smaller console 1029 MiB of the 1446
+    /// all ten have; the engine's getter is +0x5097550, which it asks each time it looks who is over (+0x3E43C30).
     pub const SHARES: usize = 0x98D_26E0;
+    pub const HAVE: usize = 0x9C3_E120;
+    pub const KINDS: usize = 10;
 }
+
+/// The textures' budget as it was set in the beginning: what [`super::pool_size::textures`] is a part of. (0: not yet.)
+static TEXTURES: AtomicU64 = AtomicU64::new(0);
 
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
@@ -585,7 +591,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let own = figures.budget.load(Relaxed);
         let budget = asked.map_or(own, |asked| super::pool_size::begins(own, asked.asked, bytes as u64, asked.card));
         let shares = |target: u64, pool: u64| {
-            for i in 0..10 {
+            for i in 0..place::KINDS {
                 let share = figure(place::SHARES + 8 * i);
                 share.store(part_of(share.load(Relaxed), target, pool), Relaxed);
             }
@@ -601,6 +607,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             shares(target, budget);
             tracing::info!("streamed memory: the engine aims for {} MiB, in a pool of {} MiB", target >> 20, budget >> 20);
         }
+        TEXTURES.store(figure(place::SHARES).load(Relaxed), Relaxed);
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
     }
@@ -620,6 +627,26 @@ pub(super) fn frame() {
     if next != now {
         pool.figures.budget.store(next, Relaxed);
     }
+    drop(pool);
+    let aim = TEXTURES.load(Relaxed);
+    if aim != 0 {
+        let share = part_of(aim, super::pool_size::textures().into(), super::pool_size::WHOLE.into());
+        // SAFETY: a figure of the engine's, which it reads word by word each time it looks at it.
+        unsafe { AtomicU64::from_ptr((super::base() + place::SHARES) as *mut u64) }.store(share, Relaxed);
+    }
+}
+
+/// What each kind of thing has of its budget, in MiB.
+fn kinds() -> String {
+    let base = super::base();
+    if base == 0 {
+        return String::new();
+    }
+    // SAFETY: figures of the engine's, which it reads and writes word by word too.
+    let figure = |rva: usize| unsafe { AtomicU64::from_ptr((base + rva) as *mut u64) }.load(Relaxed) >> 20;
+    let each: Vec<String> = (0..place::KINDS).map(|i| format!("{}/{}", figure(place::HAVE + 8 * i), figure(place::SHARES + 8 * i))).collect();
+    let [now, least] = super::pool_size::parts();
+    format!("; its kinds have of their budgets: {}; the textures' is at {now} hundredths of its own for the card's sake, {least} at the least since the last line", each.join(" "))
 }
 
 /// The engine wants the memory of a list. (What it passes first are the console's orders for its page tables.)
@@ -680,7 +707,7 @@ pub(super) fn line() -> String {
         counts.over_budget,
         counts.no_room,
         counts.landed_late,
-    )
+    ) + &kinds()
 }
 
 /// # Safety
