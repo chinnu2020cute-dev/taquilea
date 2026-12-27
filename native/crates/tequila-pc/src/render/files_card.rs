@@ -1011,12 +1011,14 @@ impl Pace {
     /// shows a texture for the first time always goes. Of the finer ones as many go as the frame has bytes for, and one at least; the others wait, and
     /// with them what was asked for later for the same handles. What somebody waits for is not held ([`Card::hurry`]).
     fn picks(&mut self, jobs: impl Iterator<Item = (u64, bool, u64)>) -> Vec<bool> {
+        let at_once = super::pressure::list_budget(AT_ONCE);
+        let finer_limit = super::pressure::finer_budget(FINER_A_FRAME);
         let (mut waiting, mut list) = (Vec::new(), 0);
         jobs.map(|(handle, finer, bytes)| {
-            if list >= AT_ONCE || waiting.contains(&handle) {
+            if list >= at_once || waiting.contains(&handle) {
                 return false;
             }
-            if finer && bytes > 0 && self.spent > 0 && self.spent + bytes > FINER_A_FRAME && !self.hurried.contains(&handle) {
+            if finer && bytes > 0 && self.spent > 0 && self.spent + bytes > finer_limit && !self.hurried.contains(&handle) {
                 waiting.push(handle);
                 return false;
             }

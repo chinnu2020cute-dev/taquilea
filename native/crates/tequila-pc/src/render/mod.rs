@@ -102,6 +102,7 @@ pub(crate) mod sharpen;
 mod sheet;
 mod shelf;
 pub(crate) mod places;
+pub(crate) mod pressure;
 mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;

@@ -27,6 +27,7 @@ mod askwhy;
 mod texheap;
 mod texslab;
 mod coldtargets;
+pub(crate) mod stream6;
 mod barriers;
 #[allow(dead_code)]
 mod bubbles;

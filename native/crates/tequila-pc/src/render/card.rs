@@ -97,6 +97,7 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+static OVER_TARGET: AtomicBool = AtomicBool::new(false);
 
 /// Until when it counts as short whatever Windows says, for memory was refused ([`again`]).
 static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -105,7 +106,9 @@ static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 pub(super) fn look() {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
     let memory = memory_used();
-    let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
+    let over = memory.is_some_and(|[used, room]| room != 0 && used > super::limit::target_of(room));
+    OVER_TARGET.store(over, Relaxed);
+    let short = refused || over || memory.is_some_and(|[used, room]| used + SHORT > room);
     IS_SHORT.store(short, Relaxed);
     super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
@@ -138,6 +141,10 @@ pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give:
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
+}
+
+pub(super) fn over_target() -> bool {
+    OVER_TARGET.load(Relaxed)
 }
 
 /// What is kept for so long with nothing in it is not wanted any more.
@@ -336,7 +343,12 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = radeon {
             tracing::info!("PC renderer: AMD {kind:?} ({:#06x}), using safe ray structure builds", said.DeviceId);
         }
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, radeon, traces: can.traces(), _samplers: samplers });
+        let dedicated = said.DedicatedVideoMemory as u64;
+        super::limit::set_dedicated(dedicated);
+        if dedicated != 0 && dedicated < super::limit::SHARE_UNDER {
+            crate::rows::default_rrb_for_tight_card();
+        }
+        let _ = CARD.set(Card { device, graphics, memory: dedicated, vendor: said.VendorId, radeon, traces: can.traces(), _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
