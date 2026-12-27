@@ -330,6 +330,12 @@ impl Renderer {
                 views.born(object);
             }
         }));
+        let of = Arc::downgrade(&views);
+        textures.on_rest(Box::new(move |these| {
+            if let Some(views) = of.upgrade() {
+                views.rest(these);
+            }
+        }));
         let of = Arc::downgrade(&space);
         textures.on_leaving(Box::new(move |address, len| {
             if let Some(space) = of.upgrade() {
@@ -376,13 +382,19 @@ impl Renderer {
     /// The texture of an object, if something was done with it so far or is now (`written`: shaders are to write it).
     pub(crate) fn texture(&self, object: usize, written: bool) -> Option<Arc<Tex>> {
         let there = self.textures.get(object);
+        if let Some(t) = there.as_ref().filter(|_| written) {
+            self.textures.is_written(t);
+            self.textures.twinned(object, t);
+        }
         if there.is_some() || !written {
             return there;
         }
-        match resources::what(object) {
-            Some(What::Texture { desc, .. }) if Shape::of(&desc).drawn() => self.textures.of(object, &desc),
-            _ => None,
-        }
+        let made = match resources::what(object) {
+            Some(What::Texture { desc, .. }) if Shape::of(&desc).drawn() => self.textures.of(object, &desc)?,
+            _ => return None,
+        };
+        self.textures.twinned(object, &made);
+        Some(made)
     }
 
     /// The texture of the API object `object` is one the card writes: what is in it is in ours, and not in the title's memory.
@@ -481,6 +493,7 @@ impl Renderer {
         self.kept.frame();
         self.uploads.frame();
         self.space.frame();
+        self.textures.let_rest(super::card::short());
         self.textures.frame();
         self.views.frame();
         self.rays.frame();
@@ -1603,7 +1616,7 @@ impl Recorder {
         for &entry in entries {
             // SAFETY: the caller's.
             let Some(Says::Unordered { resource, desc }) = (unsafe { self.says(pipe, 1, entry) }) else { continue };
-            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins[0].is_some()) else { continue };
+            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twin(0).is_some()) else { continue };
             let Some((_, part)) = tex.view(desc.as_ref(), true) else { continue };
             let all = counted && texels != 0 && [tex.title.width as u32, tex.title.height].iter().zip(groups).all(|(&size, n)| u64::from(n) * u64::from(texels) >= u64::from(size));
             let at = found.iter().position(|f| f.0.id == tex.id).unwrap_or_else(|| {

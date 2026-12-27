@@ -116,6 +116,7 @@ mod rings;
 pub(crate) mod reflex;
 pub(crate) mod records;
 mod renewed;
+mod rest;
 pub(crate) mod resources;
 mod sampler_places;
 pub(crate) mod samplers;
