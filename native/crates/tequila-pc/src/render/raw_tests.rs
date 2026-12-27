@@ -289,3 +289,16 @@ fn how_far_light_went_is_what_the_rays_say() {
     assert!(others.iter().all(|o| *o == left), "{others:x?}");
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
+
+#[test]
+fn menu_frames_without_ray_pass_do_not_count_as_distance_failures() {
+    // Before any ray pass ran, never count a miss.
+    assert!(!should_count_distance_miss(0, 100));
+    // While ray passes are active within FRESH frames, missing trace/view DOES count as a real failure.
+    assert!(should_count_distance_miss(100, 100));
+    assert!(should_count_distance_miss(100, 100 + FRESH));
+    // Once a menu/map/pause runs longer than FRESH frames without OPAQUE/RESOLVE, do NOT trip GIVEN_UP.
+    for frame in (100 + FRESH + 1)..(100 + FRESH + 200) {
+        assert!(!should_count_distance_miss(100, frame), "stale frame {frame} must not count");
+    }
+}

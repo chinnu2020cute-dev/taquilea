@@ -16,7 +16,7 @@
 //! From Tequila's `crates/larp-gpu/src/rrraw.rs` and `rrraw/` and `crates/larp-hle/src/rrtitle.rs`, after larp-more-better v0.8.1 (Beer) and
 //! Foxhound's beer (GPL-3.0-or-later). (That the engine frees two of its lists twice when nothing is made larger, see `engine/ultra.rs`, and that water
 //! turns to squares if the size changes in play, which it never does here, LarpSandwich Native by MochaMishu has found too.)
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -235,6 +235,16 @@ pub(super) fn made(it: bool) {
 
 static FAILED: AtomicU32 = AtomicU32::new(0);
 
+/// Frame number of the latest raw reflection ray pass (`OPAQUE` or `RESOLVE`).
+/// Menus, maps, and transitions can invoke DLSS RR (`distance`) without running reflection ray passes;
+/// those frames must not trip `FAILED` / `GIVEN_UP`.
+static LAST_RAY_FRAME: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_count_distance_miss(last_ray_frame: u64, now: u64) -> bool {
+    last_ray_frame != 0 && now.abs_diff(last_ray_frame) <= FRESH
+}
+
 /// A part of a frame is not as it should be. After so many in a row the engine's own reflections are back.
 fn fails(why: &str) {
     const MOST: u32 = 120;
@@ -401,7 +411,9 @@ pub(super) fn distance(
     let frames = held(&FRAMES);
     let kept = frames.traces.iter().find(|t| t.depth == of && now.abs_diff(t.frame) <= FRESH && (t.size == render || t.size == half(render)));
     let (Some(kept), Some(view)) = (kept, view) else {
-        fails("how far the rays of this picture went is not known");
+        if should_count_distance_miss(LAST_RAY_FRAME.load(Relaxed), now) {
+            fails("how far the rays of this picture went is not known");
+        }
         return Ok(());
     };
     let lens = view.lens();
@@ -551,7 +563,9 @@ impl Recorder {
     unsafe fn remember_rays(&mut self, pipe: Pipe) -> Result<(), String> {
         // SAFETY: the caller's, here and in the next ones.
         let rays = unsafe { self.shown(pipe, RAYS, "the words of the rays") }?.is(WORDS, "the words of the rays")?;
-        held(&FRAMES).pending = Some((rays.tex, self.shared().space.frames()));
+        let now = self.shared().space.frames();
+        LAST_RAY_FRAME.store(now, Relaxed);
+        held(&FRAMES).pending = Some((rays.tex, now));
         Ok(())
     }
 
@@ -598,6 +612,7 @@ impl Recorder {
     unsafe fn raw_solid(&mut self, pipe: Pipe, counted: Option<u64>) -> Result<(), String> {
         let r = self.shared();
         let now = r.space.frames();
+        LAST_RAY_FRAME.store(now, Relaxed);
         // SAFETY: as above.
         unsafe {
             let samples = self.shown(pipe, SAMPLES, "the samples of what is mirrored")?.is(DXGI_FORMAT_R11G11B10_FLOAT, "the samples of what is mirrored")?;
