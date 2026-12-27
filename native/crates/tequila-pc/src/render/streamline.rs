@@ -62,6 +62,8 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// Streamline 2.14.16, sl::kBufferTypeUIAlpha.
+const BUFFER_UI_ALPHA: u32 = 69;
 /// `kBufferTypeBidirectionalDistortionField`.
 const BUFFER_DISTORTION: u32 = 50;
 /// The window's own: only which part of it the picture has.
@@ -1080,6 +1082,7 @@ pub(super) struct Tags<'a> {
     pub(super) vectors: Tag<'a>,
     /// The picture as the window shows it, but without what lies over it.
     pub(super) hudless: Option<Tag<'a>>,
+    pub(super) ui_alpha: Option<Tag<'a>>,
     /// How the picture was turned after it was drawn ([`super::warp`]).
     pub(super) distortion: Option<Tag<'a>>,
     /// The part of the window's buffer the picture has, where that is not all of it. The rest is shown as it is.
@@ -1087,23 +1090,27 @@ pub(super) struct Tags<'a> {
 }
 
 /// Tells it what frame `frame`'s pictures are made of. It copies each texture in `list` right here, and they are at home again then: nothing that is done
-/// with them behind that counts. False: the frame goes without any of it. (Of those that need not be, one that does not fit is left out.)
+/// with them behind that counts. Returns None on failure, or whether UI coverage was included for this frame.
 ///
 /// # Safety
 /// `list` is open and goes to the card before the frame's present; the textures live until it has run.
-pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tags) -> bool {
-    let Some((api, token)) = api().and_then(|api| Some((api, token(api, frame)?))) else { return false };
+pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tags) -> Option<bool> {
+    let api = api()?;
+    let token = token(api, frame)?;
     if !of.depth.fits() || !of.vectors.fits() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("Streamline: a frame's depth or movements are larger than their texture: {:?}, {:?}; such frames go without", of.depth.extent, of.vectors.extent);
         }
-        return false;
+        return None;
     }
+    let scene = of.hudless.filter(Tag::fits);
+    let mask = of.ui_alpha.filter(Tag::fits).filter(|t| scene.is_some_and(|s| t.extent == s.extent));
     let mut resources: Vec<(Resource, u32, Extent)> = [
         (Some(of.depth), BUFFER_DEPTH),
         (Some(of.vectors), BUFFER_MOTION_VECTORS),
-        (of.hudless.filter(Tag::fits), BUFFER_HUDLESS),
+        (scene, BUFFER_HUDLESS),
+        (mask, BUFFER_UI_ALPHA),
         (of.distortion.filter(Tag::fits), BUFFER_DISTORTION),
     ]
     .into_iter()
@@ -1123,17 +1130,34 @@ pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tag
     // SAFETY: filled structures that live for the call; the caller's list.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
     said("slSetTagForFrame", result);
-    result == RESULT_OK
+    if result != RESULT_OK && mask.is_some() {
+        skip_coverage("slSetTagForFrame failed with a UI mask");
+    }
+    (result == RESULT_OK).then_some(mask.is_some())
 }
 
 // ---- DLSS's pictures ------------------------------------------------------------------------------------------------------------------------
+
+// UI recomposition is opt-in on Native Streamline. A runtime that rejects it can still use ordinary DLSS-G.
+static UI_REJECTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn wants_coverage() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| super::screen::on("LARP_FG_UI_ALPHA")) && !UI_REJECTED.load(Relaxed)
+}
+
+pub(super) fn skip_coverage(why: &str) {
+    if !UI_REJECTED.swap(true, Relaxed) {
+        tracing::warn!("Streamline: disabling UI recomposition for this session: {why}");
+    }
+}
 
 /// What it was told last ([`options_key`]; 0: nothing that still counts).
 static GIVEN: AtomicU32 = AtomicU32::new(0);
 
 /// (Off is off, for however many it would be.)
-const fn options_key(on: bool, count: u32) -> u32 {
-    if on { 1 + count } else { 1 }
+const fn options_key(on: bool, count: u32, recompose: bool) -> u32 {
+    if on { (count << 1) | recompose as u32 } else { 1 }
 }
 
 /// It refused more than so many pictures to a frame (0: it did not).
@@ -1173,18 +1197,19 @@ fn most_of(offered: u32, said: u32, refused_above: Option<u32>) -> u32 {
 /// comes back without a halt. It is told only what is new. How many it makes: fewer if it refuses so many. None: it refuses them all.
 ///
 /// Only the thread that presents may call this.
-pub(super) fn dlssg(on: bool, count: u32) -> Option<u32> {
-    options(api()?, on, count)
+pub(super) fn dlssg(on: bool, count: u32, recompose: bool) -> Option<u32> {
+    options(api()?, on, count, recompose)
 }
 
-fn options(api: &Api, on: bool, count: u32) -> Option<u32> {
+fn options(api: &Api, on: bool, count: u32, recompose: bool) -> Option<u32> {
     let first = if on { count.max(1).min(stepped_down_max().unwrap_or(MOST)) } else { count.clamp(1, MOST) };
-    if GIVEN.load(Relaxed) == options_key(on, first) {
+    let mut apart = on && recompose && wants_coverage();
+    if GIVEN.load(Relaxed) == options_key(on, first, apart) {
         return Some(first);
     }
     let viewport = viewport();
     for count in (1..=first).rev() {
-        let options = DlssgOptions {
+        let mut options = DlssgOptions {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: on.into(),
             num_frames_to_generate: count,
@@ -1204,17 +1229,31 @@ fn options(api: &Api, on: bool, count: u32) -> Option<u32> {
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(apart),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: filled structures that live for the call.
-        let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
+        let mut result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
+        if apart && !dlssg_result_ok(result) {
+            // UI quality is optional. Try the very same multiplier without it first.
+            skip_coverage(&format!("slDLSSGSetOptions returned {result}"));
+            apart = false;
+            options.enable_user_interface_recomposition = 0;
+            // SAFETY: same options and viewport as above with only the optional flag cleared.
+            result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
+        }
         if dlssg_result_ok(result) {
             if count < first {
                 STEPPED_DOWN_MAX.store(count, Relaxed);
                 tracing::info!("Streamline: DLSS makes {count} pictures to a frame here at the most; {first} were asked for");
             }
-            GIVEN.store(options_key(on, count), Relaxed);
+            GIVEN.store(options_key(on, count, apart), Relaxed);
+            if apart {
+                static REPORTED: AtomicBool = AtomicBool::new(false);
+                if !REPORTED.swap(true, Relaxed) {
+                    tracing::info!("Streamline: UI recomposition enabled with an R8 mask at {}x", count + 1);
+                }
+            }
             tracing::debug!("Streamline: DLSS's pictures {}, {count} to a frame ({result})", if on { "on" } else { "off" });
             return Some(count);
         }
@@ -1232,7 +1271,7 @@ fn options(api: &Api, on: bool, count: u32) -> Option<u32> {
 pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
     // (If it refuses, the next present tells it anew.)
     GIVEN.store(0, Relaxed);
-    dlssg(false, 1)?;
+    dlssg(false, 1, false)?;
     Some(count.max(1).min(stepped_down_max().unwrap_or(MOST)))
 }
 
@@ -1240,7 +1279,7 @@ pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
 /// and nothing else: what it hears twice for one it warns of.
 pub(super) fn resizing() {
     if let Some(api) = set_up() {
-        options(api, false, 1);
+        options(api, false, 1, false);
     }
 }
 
@@ -1590,10 +1629,15 @@ mod tests {
 
     #[test]
     fn it_hears_of_each_change_of_what_is_asked_for() {
-        let off = options_key(false, 1);
+        let off = options_key(false, 1, false);
         let mut keys = std::collections::HashSet::from([0, off]);
         assert_eq!(keys.len(), 2);
-        assert!((1..=MOST).all(|count| keys.insert(options_key(true, count)) && options_key(false, count) == off));
+        for count in 1..=MOST {
+            for ui in [false, true] {
+                assert!(keys.insert(options_key(true, count, ui)));
+                assert_eq!(options_key(false, count, ui), off);
+            }
+        }
     }
 
     #[test]
@@ -1606,7 +1650,7 @@ mod tests {
     #[test]
     fn without_it_nothing_is_asked_of_it() {
         assert!(!active() && !takes_window(true) && !has_window());
-        assert_eq!((dlssg(true, 2), dlssg_rearm(2), dlssg_state(), dlssg_vsync_supported()), (None, None, None, None));
+        assert_eq!((dlssg(true, 2, false), dlssg_rearm(2), dlssg_state(), dlssg_vsync_supported()), (None, None, None, None));
         assert!(!reflex_sleep(1) && !marker(0, 1) && !reflex_mode_with_limit(1, 0, false) && !set_constants(1, &Constants::default()));
         assert_eq!((most(1), offers(Ok(2)), offers(Err("none".into()))), (1, Ok(2), Err("none".into())));
         resizing();

@@ -348,6 +348,40 @@ fn drawn_on(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, whi
 
 const PLAIN: Wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: true };
 
+/// The coverage seen by DLSS-G must line up with what the player sees, including rescaled HUD elements.
+#[test]
+fn ui_coverage_matches_the_composited_interface() {
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    let size = [64, 36];
+    let scene = texture(&gpu, &all, 0x100, size, 28, |_, _| 0xff00_0000);
+    let ui = texture(&gpu, &all, 0x200, size, 28, |x, y| match (x, y) {
+        (2..10, 29..34) | (24..40, 26..30) => 0xffff_ffff,
+        (24..40, 30) => 0x8080_8080,
+        _ => 0,
+    });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    pass.pipeline(&gpu.device, DXGI_FORMAT_R8_UNORM, Draw::InlinePanel).unwrap();
+    let mask = drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8_UNORM, 0.0, &scene, false, Some(&ui));
+    let normal = drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &scene, false, Some(&ui));
+    let alpha = |s: &Shot, x: u32, y: u32| s.rows[s.pitch * y as usize + x as usize];
+    // Premultiplied white over black makes the red channel a reference for coverage.
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let expected = (at(&normal, x, y) & 255) as u8;
+            assert!(alpha(&mask, x, y).abs_diff(expected) <= 1, "coverage at ({x}, {y})");
+        }
+    }
+    assert_eq!([29, 30, 31].map(|y| alpha(&mask, 30, y)), [255, 128, 0]);
+    pass.wanted = || Wanted { scale: 0.5, ..PLAIN };
+    let moved = drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8_UNORM, 0.0, &scene, false, Some(&ui));
+    assert_eq!((alpha(&moved, 2, 34), alpha(&moved, 6, 33)), (255, 0));
+    let empty = drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8_UNORM, 0.0, &scene, false, None);
+    assert_eq!(alpha(&empty, 30, 29), 0);
+    assert!(gpu.complaints().is_empty());
+}
+
 /// The radar's corner gets smaller, larger or goes to the edge; the rest of the interface stays where it is.
 #[test]
 fn the_radar_has_a_size_and_a_place_of_its_own() {

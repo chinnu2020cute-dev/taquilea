@@ -495,11 +495,15 @@ impl State {
             };
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let white = chain.white();
+            let ui = over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright });
             let turned = match (&mut chain.streamline, &mut told) {
                 (Some(through), Some(told)) if told.tells() => {
                     let picture = Part { texture, format: format_of_it, bright };
                     let (device, pass, warp, keeps) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps);
-                    through.records(told, Record { device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps })
+                    through.records(told, Record {
+                        device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps,
+                        ui, panes: &panes, sheets: &mut self.sheets, done,
+                    })
                 }
                 _ if self.generated.on() || chain.intel.is_some() => None,
                 _ => self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps),
@@ -520,8 +524,8 @@ impl State {
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
                 under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
-                over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
-                white: chain.white(),
+                over: ui,
+                white,
                 shines: hdr::laid_as_light(chain.bright, picture_is),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
@@ -1064,9 +1068,9 @@ impl Chain {
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
                 tracing::warn!("PC renderer: DXGI still handles Alt+Enter: {e}");
             }
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: count + 1, ..Default::default() };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: count + 2, ..Default::default() };
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            // (Behind those of the buffers: what the window shows without the interface.)
+            // (Behind the window buffers are the HUD-less image and the UI coverage mask.)
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + step * count as usize };
             let intel = match proxy {
@@ -1077,7 +1081,7 @@ impl Chain {
                     Some(Intel { proxy, bare: (texture, view) })
                 }
             };
-            let streamline = (hands == Hands::Streamlines).then(|| Through::new(view));
+            let streamline = (hands == Hands::Streamlines).then(|| Through::new(view, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view.ptr + step }));
             Chain { targets: Vec::new(), views, streamline, composition, swap, count, window, size, format, tears, bright: false, intel }
         };
         chain.take(device)?;
@@ -1186,6 +1190,7 @@ fn flags(tears: bool) -> DXGI_SWAP_CHAIN_FLAG {
 // ---------------------------------------------------------------------------
 
 /// A picture of the engine's.
+#[derive(Clone, Copy)]
 struct Part<'a> {
     texture: &'a ID3D12Resource,
     format: DXGI_FORMAT,
@@ -1239,6 +1244,7 @@ impl PanelSlots {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Draw {
     Picture,
+    Coverage,
     Panel,
     InlinePanel,
 }
@@ -1247,7 +1253,7 @@ struct Pass {
     signature: ID3D12RootSignature,
     pane_signature: Option<ID3D12RootSignature>,
     slots: PanelSlots,
-    /// Two views for each list, and two more for what it draws beside the window.
+    /// Independent pairs per flight for the back buffer, HUD-less image, and R8 UI coverage.
     views: ID3D12DescriptorHeap,
     /// Keep both panel pipelines alive if we fall back after recording any CBV draws.
     made: Vec<((DXGI_FORMAT, Draw), ID3D12PipelineState)>,
@@ -1326,7 +1332,7 @@ impl Pass {
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let heap = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 4 * IN_THE_AIR as u32,
+                NumDescriptors: 6 * IN_THE_AIR as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
@@ -1351,12 +1357,18 @@ impl Pass {
             return Ok(p.clone());
         }
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
-        let pane = draw != Draw::Picture;
+        let pane = matches!(draw, Draw::Panel | Draw::InlinePanel);
+        let pixel: &[u8] = match draw {
+            Draw::Coverage => include_bytes!("../../shaders/screen_ui_alpha.dxil"),
+            Draw::Picture => TEXEL,
+            _ if format == DXGI_FORMAT_R8_UNORM => include_bytes!("../../shaders/screen_ui_pane.dxil"),
+            _ => PANE,
+        };
         let signature = if draw == Draw::Panel { self.pane_signature.as_ref().ok_or("no panel signature")? } else { &self.signature };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(signature.clone())),
             VS: code(CORNER),
-            PS: code(if pane { PANE } else { TEXEL }),
+            PS: code(pixel),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -1397,7 +1409,8 @@ impl Pass {
     ) -> Result<(), String> {
         let ([x, y], [width, height]) = (pane.at, pane.size);
         let constants = [x, y, width, height, white.to_bits(), 0, 0, 0];
-        let panel = if self.pane_signature.is_some() {
+        // The extra pass precedes the regular panel CBV allocation. Its constants are inline.
+        let panel = if self.pane_signature.is_some() && format != DXGI_FORMAT_R8_UNORM {
             self.pipeline(device, format, Draw::Panel)
                 .and_then(|p| self.slots.put(device, &constants).map(|va| (p, va)))
                 .inspect_err(|why| tracing::warn!("PC renderer: falling back to inline panel constants: {why}"))
@@ -1448,14 +1461,16 @@ impl Pass {
         const UNDER_IS_BRIGHT: u32 = 8;
         const OVER_IS_BRIGHT: u32 = 16;
         const IN_LIGHT: u32 = 32;
-        let pipeline = self.pipeline(device, format, Draw::Picture)?;
-        let beside_the_window = n >= IN_THE_AIR as u32;
+        let coverage = format == DXGI_FORMAT_R8_UNORM;
+        let pipeline = self.pipeline(device, format, if coverage { Draw::Coverage } else { Draw::Picture })?;
+        let beside_the_window = coverage || n >= IN_THE_AIR as u32;
         if !beside_the_window {
             // Both the ordinary and generated present call draw once before all their lay calls.
             self.slots.flight = n as usize;
             self.slots.next = 0;
         }
-        let slot = 2 * (n % (2 * IN_THE_AIR as u32));
+        let pair = if coverage { (2 * IN_THE_AIR) as u32 + n % IN_THE_AIR as u32 } else { n % (2 * IN_THE_AIR as u32) };
+        let slot = 2 * pair;
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
