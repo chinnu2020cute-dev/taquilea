@@ -340,7 +340,28 @@ struct Store {
 }
 
 impl Store {
+    fn discard(&mut self, name: Name) {
+        if let Some(s) = self.named.remove(&name)
+            && s.users == 0
+        {
+            self.kept.remove(&s.since);
+            self.kept_bytes -= s.bytes;
+        }
+    }
+
+    /// A failed upload can have left the handle already, but must never stay kept as a cache hit.
+    fn discard_failed(&mut self, tex: &Arc<Tex>) {
+        let names: Vec<_> = self.named.iter().filter(|(_, s)| Arc::ptr_eq(&s.tex, tex)).map(|(&name, _)| name).collect();
+        for name in names {
+            self.discard(name);
+        }
+    }
+
     fn find(&mut self, name: Name, key: &Key) -> Option<Arc<Tex>> {
+        if self.named.get(&name).is_some_and(|s| s.tex.upload_failed()) {
+            self.discard(name);
+            return None;
+        }
         let s = self.named.get_mut(&name).filter(|s| s.key == *key)?;
         if s.users == 0 {
             self.kept.remove(&s.since);
@@ -352,12 +373,14 @@ impl Store {
 
     /// A new one has this name from now on, and one that has it. `false`: another in use has the name already.
     fn enter(&mut self, name: Name, key: Key, tex: &Arc<Tex>) -> bool {
+        if tex.upload_failed() {
+            return false;
+        }
         if let Some(s) = self.named.get(&name) {
-            if s.users > 0 {
+            if s.users > 0 && !s.tex.upload_failed() {
                 return false;
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes -= s.bytes;
+            self.discard(name);
         }
         self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
         true
@@ -366,6 +389,10 @@ impl Store {
     /// One less has it.
     fn leave(&mut self, name: Name, tex: &Arc<Tex>) {
         let Some(s) = self.named.get_mut(&name).filter(|s| Arc::ptr_eq(&s.tex, tex)) else { return };
+        if tex.upload_failed() {
+            self.discard(name);
+            return;
+        }
         s.users -= 1;
         if s.users == 0 {
             // The last handle can go before there is a texture on the card, or there never is one. Kept with no bytes, what it takes later would count for
@@ -1144,11 +1171,11 @@ impl Files {
                 Some((_, bytes)) if new => self.load(l.handle, &l.tex, &l.layout, bytes),
                 Some(_) => {
                     self.counts.same.fetch_add(1, Relaxed);
-                    self.arrive(l.handle, None);
+                    self.arrive(l.handle, None, None);
                 }
                 None => {
                     self.odd("a texture in memory that is not there", || format!("{address:#x}: {:?}", l.layout.desc));
-                    self.arrive(l.handle, None);
+                    self.arrive(l.handle, None, None);
                 }
             }
         });
@@ -1212,7 +1239,8 @@ impl Files {
 
     fn done(&self, what: Done) {
         match what {
-            Done::Filled(job) => self.publish(job),
+            Done::Filled(job) => self.publish(job, true),
+            Done::Failed(job) => self.publish(job, false),
             Done::Moved(tex) => self.moved(&tex),
         }
     }
@@ -1236,18 +1264,21 @@ impl Files {
     }
 
     /// The card is through with a texture: every slot that shows its handle shows it.
-    fn publish(&self, job: Job) {
+    fn publish(&self, job: Job, filled: bool) {
         let Job { handle, into: tex, uploads, kept, since } = job;
         // (What the rows lay in is free again at once. But a buffer of its own for a large level takes the driver a while to let go: whoever waits
         // for the texture has it first.)
         let over = files_opt2().then_some((uploads, kept));
-        let there = tex.there().is_some();
+        let there = filled && tex.there().is_some();
         let late = late_files();
         if !late.is_zero() {
             std::thread::sleep(late.saturating_sub(since.elapsed()));
         }
-        self.arrive(handle, there.then_some(&tex));
+        self.arrive(handle, there.then_some(&tex), (!filled).then_some(&tex));
         drop(over);
+        if !filled {
+            return;
+        }
         let (c, way) = (&self.counts, since.elapsed().as_micros() as u64);
         c.shown.fetch_add(1, Relaxed);
         c.way.fetch_add(way, Relaxed);
@@ -1255,11 +1286,14 @@ impl Files {
     }
 
     /// What was on its way to a handle is there, or came to nothing.
-    fn arrive(&self, handle: u64, tex: Option<&Arc<Tex>>) {
+    fn arrive(&self, handle: u64, tex: Option<&Arc<Tex>>, failed: Option<&Arc<Tex>>) {
         // (The one before may go with this: not while the handles are locked.)
         let mut _before = None;
         let told = {
             let mut books = self.books();
+            if let Some(failed) = failed {
+                books.store.discard_failed(failed);
+            }
             if let Some(tex) = tex {
                 // (Those that show something else by now are forgotten from time to time.)
                 let mut by = lock(&tex.by);
@@ -1273,6 +1307,20 @@ impl Files {
             books.get(handle).map_or(Vec::new(), |r| {
                 r.flying -= 1;
                 r.came = r.came.wrapping_add(1);
+                if let Some(failed) = failed {
+                    // Do not forget a later change that has already been queued. No unfilled levels
+                    // can be used as the basis of a new change, and the last shown texture stays.
+                    if r.latest.as_ref().is_some_and(|t| Arc::ptr_eq(t, failed)) {
+                        (r.latest, r.name, r.whole) = (None, None, false);
+                        if r.changes.is_empty() {
+                            r.target = r.mips();
+                        }
+                    }
+                    if let Some(p) = r.own.as_mut() {
+                        // An ordinary later read of the same bytes must not assume they reached the card.
+                        (p.sum, p.seen) = (None, None);
+                    }
+                }
                 if tex.is_some() {
                     _before = std::mem::replace(&mut r.shown, tex.cloned());
                 }
@@ -1967,6 +2015,109 @@ mod pressure_tests {
         assert!(files.layout_at(&key, 10).is_none());
         assert!(Arc::ptr_eq(&full, &files.layout(&key).unwrap()));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    fn drain_uploads(files: &Files, worker: &mut Worker) {
+        loop {
+            worker.turn(&files.card, &mut |d| files.done(d));
+            if worker.idle(&files.card) {
+                break;
+            }
+            worker.wait(&files.card);
+        }
+    }
+
+    fn failed_upload_keeps_the_shown_record(newer: bool) {
+        let Some(gpu) = super::super::files_card::upload_test_gpu() else {
+            eprintln!("skipped: no D3D12 WARP device for the files publication test");
+            return;
+        };
+        let files = Files::new(&gpu.device).unwrap();
+        let mut worker = Worker::default();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = files.layout(&key).unwrap();
+        let make = || Tex::new(&files.card, &key, &layout, 0);
+        let shown = make();
+        let bad = make();
+        let next = make();
+        let bad_name = Name { path: 7, index: 5, first: 0 };
+        let next_name = Name { path: 7, index: 6, first: 0 };
+        let handle = {
+            let mut books = files.books();
+            let mut r = Record::new(key, Some(layout.clone()), Kind::InPlace);
+            r.latest = Some(shown.clone());
+            r.whole = true;
+            r.flying = 1;
+            books.insert(r).unwrap()
+        };
+        let send = |into: Arc<Tex>| {
+            let upload = files.card.blank(&into, &layout, &[(0, 0)]).unwrap();
+            files.card.send(Job { handle, into, uploads: vec![upload], kept: None, since: Instant::now() });
+        };
+        send(shown.clone());
+        drain_uploads(&files, &mut worker);
+        let completed = *lock(&files.done.0);
+        let shown_count = files.counts.shown.load(Relaxed);
+        {
+            let mut books = files.books();
+            assert!(books.get(handle).unwrap().shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, &shown)));
+            assert!(books.store.enter(bad_name, key, &bad));
+            if newer {
+                // Another change may have let go of the producer before the worker knew it had failed.
+                assert!(bad.there().is_some());
+                books.store.leave(bad_name, &bad);
+                assert!(books.store.kept_bytes > 0);
+                assert!(books.store.enter(next_name, key, &next));
+            }
+            let r = books.get(handle).unwrap();
+            r.latest = Some(if newer { next.clone() } else { bad.clone() });
+            r.name = Some(if newer { next_name } else { bad_name });
+            r.target = 0;
+            r.whole = true;
+            r.flying = if newer { 2 } else { 1 };
+        }
+        worker.fail_recording(true);
+        send(bad.clone());
+        drain_uploads(&files, &mut worker);
+        assert_eq!(*lock(&files.done.0), completed + 1, "the waiter is notified once");
+        assert_eq!(files.counts.shown.load(Relaxed), shown_count, "a failed upload is not shown");
+        {
+            let mut books = files.books();
+            assert!(books.store.find(bad_name, &key).is_none(), "the failed texture cannot be a cache hit");
+            assert_eq!(books.store.kept_bytes, 0, "a failed cached allocation is not kept");
+            let r = books.get(handle).unwrap();
+            assert!(r.shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, &shown)), "the last valid image remains");
+            assert_eq!(r.came, 2);
+            assert_eq!(r.flying, u32::from(newer));
+            if newer {
+                assert!(r.latest.as_ref().is_some_and(|t| Arc::ptr_eq(t, &next)));
+                assert!(r.name == Some(next_name));
+            } else {
+                assert!(r.latest.is_none() && r.name.is_none() && !r.whole);
+                assert_eq!(r.brings(0), (0, r.mips()), "the next request cannot assume the failed levels");
+            }
+        }
+        if newer {
+            send(next.clone());
+            drain_uploads(&files, &mut worker);
+            let mut books = files.books();
+            let r = books.get(handle).unwrap();
+            assert_eq!(r.flying, 0);
+            assert!(r.shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, &next)));
+            assert_eq!(*lock(&files.done.0), completed + 2);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("tested failed files publication with newer={newer}");
+    }
+
+    #[test]
+    fn failed_upload_completes_the_handle_without_replacing_its_texture() {
+        failed_upload_keeps_the_shown_record(false);
+    }
+
+    #[test]
+    fn failed_upload_does_not_clear_a_newer_in_flight_texture() {
+        failed_upload_keeps_the_shown_record(true);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
@@ -305,6 +305,8 @@ pub(super) struct Tex {
     pub(super) held: u32,
     pub(super) levels: u32,
     made: Mutex<Stand>,
+    /// A job could not fill this texture before submission. Its allocation may still be held by jobs or references.
+    upload_failed: AtomicBool,
     /// Zero until creation finishes, then the allocation size plus one (one on failure).
     allocation: AtomicU64,
     /// Handles that have shown it. (Some do not any more.)
@@ -356,13 +358,25 @@ impl Tex {
             held,
             levels: l.mips - base,
             made: Mutex::new(Stand::New),
+            upload_failed: AtomicBool::new(false),
             allocation: AtomicU64::new(0),
             by: Mutex::default(),
         })
     }
 
-    /// Where it lies now; it is made if it was not. `None`: the card would not.
+    pub(super) fn upload_failed(&self) -> bool {
+        self.upload_failed.load(Acquire)
+    }
+
+    fn fail_upload(&self) {
+        self.upload_failed.store(true, Release);
+    }
+
+    /// Where it lies now; it is made if it was not. `None`: its upload failed or the card would not.
     pub(super) fn there(&self) -> Option<Arc<Made>> {
+        if self.upload_failed() {
+            return None;
+        }
         let mut made = lock(&self.made);
         if let Stand::New = *made {
             *made = self.make(false).map_or(Stand::Failed, Stand::There);
@@ -1275,13 +1289,13 @@ impl Card {
     }
 
     /// Sends a closed list, and says which value the fence has when it is done.
-    fn execute(&self, list: &ID3D12GraphicsCommandList7) -> Result<u64, String> {
-        let list: ID3D12CommandList = list.cast().map_err(err("a list"))?;
+    fn execute(&self, list: &ID3D12GraphicsCommandList7) -> Result<u64, RecordError> {
+        let list: ID3D12CommandList = list.cast().map_err(err("a list")).map_err(RecordError::Before)?;
         let mut sent = lock(&self.sent);
         // SAFETY: a closed list of our own; whoever sends it keeps what it names until the fence has come so far.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            self.queue.Signal(&self.fence, *sent + 1).map_err(err("the files' signal"))?;
+            self.queue.Signal(&self.fence, *sent + 1).map_err(err("the files' signal")).map_err(RecordError::Signal)?;
         }
         *sent += 1;
         self.counts.lists.fetch_add(1, Relaxed);
@@ -1319,7 +1333,7 @@ impl Card {
                     list.CopyTextureRegion(&of_rows(&to, rows), 0, 0, 0, &of_part(texture, part), None);
                 }
                 list.Close().map_err(err("a list that reads"))?;
-                let value = self.execute(&list)?;
+                let value = self.execute(&list).map_err(RecordError::why)?;
                 self.fence.SetEventOnCompletion(value, HANDLE::default()).map_err(err("the wait for a read"))?;
                 let mut p = std::ptr::null_mut();
                 to.Map(0, None, Some(&mut p)).map_err(err("the mapping of a read"))?;
@@ -1392,8 +1406,31 @@ fn location(resource: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, what: D3D1
 /// What the card is through with.
 pub(super) enum Done {
     Filled(Job),
+    /// No valid contents arrived. The handle must finish its wait all the same.
+    Failed(Job),
     /// The texture lies elsewhere now: whoever shows it shows that.
     Moved(Arc<Tex>),
+}
+
+impl Done {
+    fn finished(job: Job) -> Self {
+        if job.into.upload_failed() { Self::Failed(job) } else { Self::Filled(job) }
+    }
+}
+
+/// A list that could not be sent, or whose signal failed after it was sent. Only the former proves that its copies never ran.
+#[derive(Debug)]
+enum RecordError {
+    Before(String),
+    Signal(String),
+}
+
+impl RecordError {
+    fn why(self) -> String {
+        match self {
+            Self::Before(why) | Self::Signal(why) => why,
+        }
+    }
 }
 
 /// A list on its way: the fence's value when it is done, what it does, what it was recorded with, and all it names.
@@ -1417,13 +1454,21 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
         if card.options.skip_empty && job.cache_hit() && job.into.allocated().is_some() {
             continue;
         }
-        let Some(into) = job.into.there() else { continue };
+        let Some(into) = job.into.there() else {
+            if !job.cache_hit() {
+                job.into.fail_upload();
+            }
+            continue;
+        };
+        let kept = job.kept.as_ref().filter(|(_, parts)| !card.options.skip_empty || !parts.is_empty()).map(|(old, parts)| (old.there(), parts));
+        if kept.as_ref().is_some_and(|(old, parts)| old.is_none() && !parts.is_empty()) {
+            // A failed predecessor cannot supply the levels the new texture needs.
+            job.into.fail_upload();
+            continue;
+        }
         // SAFETY: the list names textures and buffers the jobs and `held` hold, which are kept until it has run.
         unsafe {
-            if let Some((old, parts)) = &job.kept
-                && (!card.options.skip_empty || !parts.is_empty())
-                && let Some(old) = old.there()
-            {
+            if let Some((Some(old), parts)) = kept {
                 // (The older one may have been filled a moment ago, in this list.)
                 let b = [D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
@@ -1526,6 +1571,8 @@ pub(super) struct Worker {
     tidied: Option<Instant>,
     trimmed: Option<Instant>,
     last_upload: Option<Instant>,
+    #[cfg(test)]
+    fail_recording: Option<bool>,
 }
 
 impl Worker {
@@ -1536,6 +1583,11 @@ impl Worker {
     #[cfg(test)]
     pub(super) fn turn(&mut self, card: &Card, done: &mut dyn FnMut(Done)) {
         self.serve(card, done, || {});
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_recording(&mut self, after_copies: bool) {
+        self.fail_recording = Some(after_copies);
     }
 
     /// Sends what is to be sent, and gives `done` every job the card is through with, in their order.
@@ -1654,13 +1706,20 @@ impl Worker {
                 if let Some(previous) = self.flights.back_mut() {
                     previous.jobs.extend(jobs);
                 } else {
-                    jobs.into_iter().for_each(|j| done(Done::Filled(j)));
+                    jobs.into_iter().for_each(|j| done(Done::finished(j)));
                 }
             }
             Err(why) => {
-                card.failed(&why);
+                // A signal may fail after ExecuteCommandLists. Keep that existing path separate from a
+                // failure known to precede submission; do not infer that the submitted copies never ran.
+                if matches!(&why, RecordError::Before(_)) {
+                    for j in jobs.iter().filter(|j| !j.cache_hit()) {
+                        j.into.fail_upload();
+                    }
+                }
+                card.failed(&why.why());
                 self.land(card, u64::MAX, done);
-                jobs.into_iter().for_each(|j| done(Done::Filled(j)));
+                jobs.into_iter().for_each(|j| done(Done::finished(j)));
             }
         }
     }
@@ -1736,7 +1795,7 @@ impl Worker {
             Ok(Some((value, recorded))) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, recorded, _held: held }),
             // (Nothing was sent: the textures stay where they are.)
             Ok(None) => tracing::warn!("PC renderer: a list that moves files' textures was left out"),
-            Err(why) => card.failed(&why),
+            Err(why) => card.failed(&why.why()),
         }
     }
 
@@ -1754,24 +1813,34 @@ impl Worker {
                 *lock(&t.made) = Stand::There(new);
                 done(Done::Moved(t));
             }
-            f.jobs.into_iter().for_each(|j| done(Done::Filled(j)));
+            f.jobs.into_iter().for_each(|j| done(Done::finished(j)));
             self.idle.push(f.recorded);
         }
     }
 
-    fn record(&mut self, card: &Card, what: impl FnOnce(&ID3D12GraphicsCommandList7, &mut Pace) -> bool) -> Result<Option<(u64, Recorded)>, String> {
+    fn record(&mut self, card: &Card, what: impl FnOnce(&ID3D12GraphicsCommandList7, &mut Pace) -> bool) -> Result<Option<(u64, Recorded)>, RecordError> {
+        #[cfg(test)]
+        let failure = self.fail_recording.take();
+        #[cfg(test)]
+        if failure == Some(false) {
+            return Err(RecordError::Before("injected failure before recording".into()));
+        }
         // SAFETY: a list of our own whose last run is over.
         unsafe {
             let (allocator, list) = match self.idle.pop() {
                 Some((a, l)) => {
-                    a.Reset().map_err(err("the files' allocator again"))?;
-                    l.Reset(&a, None).map_err(err("the files' list again"))?;
+                    a.Reset().map_err(err("the files' allocator again")).map_err(RecordError::Before)?;
+                    l.Reset(&a, None).map_err(err("the files' list again")).map_err(RecordError::Before)?;
                     (a, l)
                 }
-                None => card.list()?,
+                None => card.list().map_err(RecordError::Before)?,
             };
             let copied = what(&list, &mut self.pace);
-            list.Close().map_err(err("the files' list"))?;
+            #[cfg(test)]
+            if failure == Some(true) {
+                return Err(RecordError::Before("injected failure after recording, before submission".into()));
+            }
+            list.Close().map_err(err("the files' list")).map_err(RecordError::Before)?;
             if card.options.skip_empty && !copied {
                 self.idle.push((allocator, list));
                 return Ok(None);
@@ -1829,6 +1898,30 @@ impl Worker {
         let nap = if card::adaptive_trim() { Self::interval(card).unwrap_or(NAP).min(NAP) } else { NAP };
         // SAFETY: our events.
         unsafe { WaitForMultipleObjects(&[card.woken[0].0, card.woken[1].0], false, nap.as_millis() as u32) };
+    }
+}
+
+/// The upload failure fixtures use a software device, independent of the default adapter's texture-cast support.
+#[cfg(test)]
+pub(super) fn upload_test_gpu() -> Option<super::testgpu::Gpu> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
+    use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
+
+    // SAFETY: plain device and queue creation on WARP, for small synthetic textures only.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+        let description = adapter.GetDesc1().ok()?;
+        assert_ne!(description.Flags & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        println!("synthetic upload test adapter: WARP (vendor {:04x})", description.VendorId);
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+        let device = device?;
+        let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        }).ok()?;
+        Some(super::testgpu::Gpu { device, queue })
     }
 }
 
@@ -2136,8 +2229,10 @@ mod tests {
         let mut done = Vec::new();
         loop {
             worker.turn(card, &mut |d| {
-                if let Done::Filled(j) = d {
-                    done.push(j.handle);
+                match d {
+                    Done::Filled(j) => done.push(j.handle),
+                    Done::Failed(j) => panic!("unexpected failed upload {}", j.handle),
+                    Done::Moved(_) => {}
                 }
             });
             if worker.idle(card) {
@@ -2145,6 +2240,109 @@ mod tests {
             }
             worker.wait(card);
         }
+    }
+
+    fn upload_failure_keeps_only_the_valid_hits(after_copies: bool) {
+        let Some(gpu) = upload_test_gpu() else {
+            eprintln!("skipped: no D3D12 WARP device for the upload failure test");
+            return;
+        };
+        let card = Card::new(&gpu.device).unwrap();
+        let mut worker = Worker::default();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let make = || Tex::new(&card, &key, &layout, 0);
+        let good = make();
+        let bad = make();
+        let hit = |handle, into: Arc<Tex>| Job { handle, into, uploads: Vec::new(), kept: None, since: Instant::now() };
+        let upload = |handle, into: Arc<Tex>| Job {
+            uploads: vec![card.blank(&into, &layout, &[(0, 0)]).unwrap()],
+            ..hit(handle, into)
+        };
+        worker.upload(&card, vec![upload(1, good.clone())], &mut |_| panic!("early upload"));
+        assert_eq!(settle(&card, &mut worker), [1]);
+        let before = card.read(&good, &layout, 0).unwrap();
+        let lists = card.counts.lists.load(Relaxed);
+        worker.fail_recording(after_copies);
+        let mut arrived = Vec::new();
+        worker.upload(
+            &card,
+            vec![upload(2, bad.clone()), hit(3, bad.clone()), hit(4, good.clone())],
+            &mut |d| match d {
+                Done::Filled(j) => arrived.push((j.handle, j.into.there().is_some())),
+                Done::Failed(j) => {
+                    assert!(j.into.there().is_none());
+                    arrived.push((j.handle, false));
+                }
+                Done::Moved(_) => panic!("unexpected move"),
+            },
+        );
+        assert_eq!(arrived, [(2, false), (3, false), (4, true)]);
+        assert_eq!(card.counts.lists.load(Relaxed), lists, "nothing was sent");
+        assert!(worker.flights.is_empty());
+        assert!(bad.there().is_none(), "the failed destination must not be allocated or used again");
+        assert_eq!(bad.bytes() > 0, after_copies, "an allocation already made stays owned by the texture");
+        let alive = card.counts.alive.load(Relaxed);
+        drop(bad);
+        Worker::collect(&card);
+        assert_eq!(card.counts.alive.load(Relaxed), alive - u64::from(after_copies));
+        assert_eq!(card.read(&good, &layout, 0).unwrap(), before);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("tested an unsent upload with after_copies={after_copies}");
+    }
+
+    #[test]
+    fn failure_before_recording_does_not_publish_the_upload() {
+        upload_failure_keeps_only_the_valid_hits(false);
+    }
+
+    #[test]
+    fn failure_after_recording_does_not_publish_the_upload() {
+        upload_failure_keeps_only_the_valid_hits(true);
+    }
+
+    #[test]
+    fn an_upload_cannot_keep_parts_of_a_failed_texture() {
+        let Some(gpu) = upload_test_gpu() else {
+            eprintln!("skipped: no D3D12 WARP device for the dependent upload test");
+            return;
+        };
+        let card = Card::new(&gpu.device).unwrap();
+        let mut worker = Worker::default();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let make = || Tex::new(&card, &key, &layout, 0);
+        let bad = make();
+        let job = |handle, into: Arc<Tex>, kept| Job {
+            handle,
+            uploads: vec![card.blank(&into, &layout, &[(0, 0)]).unwrap()],
+            into,
+            kept,
+            since: Instant::now(),
+        };
+        worker.fail_recording(true);
+        worker.upload(&card, vec![job(1, bad.clone(), None)], &mut |_| {});
+        let bad_upgrade = make();
+        let independent = make();
+        card.send(job(2, bad_upgrade.clone(), Some((bad.clone(), vec![(0, 0)]))));
+        card.send(job(3, independent.clone(), Some((bad, Vec::new()))));
+        let mut done = Vec::new();
+        loop {
+            worker.turn(&card, &mut |d| match d {
+                Done::Filled(j) => done.push((j.handle, true)),
+                Done::Failed(j) => done.push((j.handle, false)),
+                Done::Moved(_) => {}
+            });
+            if worker.idle(&card) {
+                break;
+            }
+            worker.wait(&card);
+        }
+        assert_eq!(done, [(2, false), (3, true)]);
+        assert!(bad_upgrade.there().is_none(), "required older contents never arrived");
+        assert!(independent.there().is_some(), "an empty kept range needs no old contents");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("a missing nonempty kept range was rejected");
     }
 
     #[test]
@@ -2186,7 +2384,7 @@ mod tests {
         let mut order = Vec::new();
         worker.land(&card, u64::MAX, &mut |done| {
             assert!(!Arc::ptr_eq(&tex.there().unwrap(), &before));
-            order.push(match done { Done::Moved(_) => 0, Done::Filled(j) => j.handle });
+            order.push(match done { Done::Moved(_) => 0, Done::Filled(j) => j.handle, Done::Failed(j) => panic!("unexpected failed upload {}", j.handle) });
         });
         assert_eq!(order, [0, 6]);
         assert_eq!(card.read(&tex, &layout, 0).unwrap(), expected[&(0, 0)]);
@@ -2277,7 +2475,7 @@ mod tests {
         }
         let mut land = |reached| {
             let mut done = Vec::new();
-            worker.land(&card, reached, &mut |d| done.extend(match d { Done::Filled(j) => Some(j.handle), Done::Moved(_) => None }));
+            worker.land(&card, reached, &mut |d| done.extend(match d { Done::Filled(j) => Some(j.handle), Done::Failed(j) => panic!("unexpected failed upload {}", j.handle), Done::Moved(_) => None }));
             (done, worker.flights.len(), worker.idle.len())
         };
         assert_eq!(land(0), (vec![], 3, 0));
