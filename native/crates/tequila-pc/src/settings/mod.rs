@@ -964,7 +964,10 @@ impl Block {
 }
 
 /// What the engine gets for a field: what Max Ray Tracing holds it at, else what is chosen, unless that breaks the picture. None: its own.
-fn counts(key: &'static str, chosen: Option<f64>, own: f64) -> Option<f64> {
+fn counts(key: &'static str, chosen: Option<f64>, own: f64, output: Option<(u32, u32)>) -> Option<f64> {
+    if key == "lens_flares_screen_res_div_exponent" {
+        return held::lens_flares_held(chosen, own, output);
+    }
     crate::render::raw::holds(key).or_else(|| held::held(key, chosen, Some(own)))
 }
 
@@ -996,8 +999,18 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut ours = Vec::new();
+    let mut picture_note = None;
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
+        // The size of the picture is settled once, before options so resolution-aware floors (e.g. lens flares) see it on pass 1.
+        if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
+            let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
+            let chosen = chosen(&s.opts).map(|(shape, _)| shape.output);
+            let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed((w, h))));
+            block.takes(o.def.target, size(w, h));
+            interface(block, (w, h));
+            picture_note = Some(format!("the picture is {w}x{h}"));
+        }
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             // (The engine is just being given another black level for a moment: [`late`].)
@@ -1005,21 +1018,15 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                 continue;
             }
             let own = *o.own.get_or_insert(was);
-            let now = counts(o.def.key, o.value(), own).or_else(|| at_distance(o.def.key, own, scale?));
+            let now = counts(o.def.key, o.value(), own, s.output).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
             }
         }
         tell_distance(&s.opts, scale);
-        // The size of the picture is settled once: the engine makes its pictures once.
-        if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
-            let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
-            let chosen = chosen(&s.opts).map(|(shape, _)| shape.output);
-            let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed((w, h))));
-            block.takes(o.def.target, size(w, h));
-            interface(block, (w, h));
-            ours.push(format!("the picture is {w}x{h}"));
+        if let Some(note) = picture_note {
+            ours.push(note);
         }
     }
     first.then(|| ours.join(", "))
@@ -1106,7 +1113,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key)) || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
-        let v = counts(key, o.value(), own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let v = counts(key, o.value(), own, s.output).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         given.push(format!("{key} = {}", o.text(v)));
@@ -1691,7 +1698,7 @@ mod tests {
                     Target::Field { at, .. } => {
                         // (Whatever the engine has there by itself, the preset's value is not held back.)
                         for own in [0.0, 1.0, 3.0] {
-                            assert!(wants.is_none() || counts(o.def.key, wants, own) == wants, "{name}: {key} = {value} is held back");
+                            assert!(wants.is_none() || counts(o.def.key, wants, own, None) == wants, "{name}: {key} = {value} is held back");
                         }
                         format!("the engine's settings, {at:#x}")
                     }

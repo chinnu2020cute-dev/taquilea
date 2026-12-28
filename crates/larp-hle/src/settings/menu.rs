@@ -1393,7 +1393,8 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
     opt.wanted = to;
     let saved = format!("written to {}", s.path.display());
-    let when = match (dof, opt.menu_when(s.live)) {
+    let when_kind = opt.menu_when(s.live);
+    let when = match (dof, when_kind) {
         _ if vignette => {
             opt.running = to;
             Vignette::apply(opt.written());
@@ -1420,11 +1421,18 @@ fn change(s: &mut State, o: usize, to: Pick) {
         }
         (None, When::Start(why)) => format!("at the next start ({why})"),
     };
+    let now_text = opt.text(to);
+    if def.target == Target::Upscaler && matches!(when_kind, When::Now | When::Reset) {
+        if let Some(lf) = s.opts.iter_mut().find(|o| o.def.key == "lens_flares_screen_res_div_exponent") {
+            lf.queued.get_or_insert(lf.running);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        now_text
     );
 }
 
@@ -3051,5 +3059,30 @@ mod tests {
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
+    }
+
+    #[test]
+    fn changing_upscaler_live_queues_lens_flares_reclamp() {
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-upscaler-lf-{}.ini", std::process::id()));
+        let contents = "[picture]\nupscaler = off\n";
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        let up = s.opts.iter().position(|o| o.def.target == Target::Upscaler).unwrap();
+        let lf = s.opts.iter().position(|o| o.def.key == "lens_flares_screen_res_div_exponent").unwrap();
+        s.opts[up].env = None;
+        let dlss = s.opts[up].def.choices.iter().position(|c| c.text == "dlss").unwrap();
+        let mut request = 0_u8;
+        larp_gpu::dlss::reset_hooked(&raw mut request as usize);
+        larp_gpu::dlss::render_thread_hooked();
+        s.live = true;
+        if matches!(s.opts[up].menu_when(s.live), When::Now | When::Reset) {
+            QUEUED.store(false, std::sync::atomic::Ordering::Release);
+            change(&mut s, up, Some(dlss));
+            assert!(s.opts[lf].queued.is_some());
+            assert!(QUEUED.swap(false, std::sync::atomic::Ordering::AcqRel));
+        }
+        let _ = std::fs::remove_file(&s.path);
     }
 }
