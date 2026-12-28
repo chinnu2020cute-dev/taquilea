@@ -75,6 +75,8 @@ thread_local! {
     // Fail once before entering the driver so the next draw can retry normally.
     static FAIL_NEXT_PIPELINE: std::cell::Cell<Option<Draw>> = const { std::cell::Cell::new(None) };
     static FAIL_NEXT_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_READBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_PRESENT_CLOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
@@ -374,8 +376,16 @@ impl State {
         self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])
     }
 
+    /// Discard an interrupted recording before any new work or change of swap chain.
+    fn recover_present(&mut self) -> Result<(), String> {
+        let abandoned = self.air.discard_recording(&self.device)?;
+        self.sheets.recover(abandoned);
+        Ok(())
+    }
+
     /// Whether a frame was handed over, including one handed to the generator.
     fn show(&mut self, planes: &[Plane], lists: Option<&Submission>) -> Result<bool, String> {
+        self.recover_present()?;
         let frame = frames::so_far() + 1;
         let turn = self.turn.clone();
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
@@ -621,7 +631,7 @@ impl State {
         self.generated.plain = self.air.last[whose as usize];
         // (What may stand without work is the engine's queue: it is through with this frame where the end of it began.)
         let number = if ended.is_some() { tickhold::last() } else { tickhold::sent(&self.queue, sent) };
-        self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
+        self.sheets.sent(self.air.n);
         if let Some((bytes, footprint)) = read {
             self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
             let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white() };
@@ -723,6 +733,10 @@ unsafe fn read_back(
     list: &ID3D12GraphicsCommandList7,
     buffer: &ID3D12Resource,
 ) -> Result<(ID3D12Resource, D3D12_SUBRESOURCE_FOOTPRINT), String> {
+    #[cfg(test)]
+    if FAIL_NEXT_READBACK.replace(false) {
+        return Err("injected picture readback failure".into());
+    }
     let (mut at, mut bytes) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0);
     let mut to: Option<ID3D12Resource> = None;
     // SAFETY: questions about a live texture, a plain creation, and a copy of all of it into a buffer made for that.
@@ -813,8 +827,23 @@ impl Sheets {
         ready.recv().map_err(|_| "the panel upload thread stopped")??.pop().ok_or_else(|| "no panel upload".into())
     }
 
-    fn iter_mut(&mut self) -> std::slice::IterMut<'_, Sheet> {
-        self.all.iter_mut()
+    /// A real submission owns every sheet reserved for it, until its signal.
+    fn sent(&mut self, n: u64) {
+        for sheet in &mut self.all {
+            if sheet.until == u64::MAX {
+                sheet.until = n;
+            }
+            sheet.previous_until = None;
+        }
+    }
+
+    /// Restore the last reader only when the recording did not go to the card. On other errors an uncertain reader stays reserved.
+    fn recover(&mut self, abandoned: bool) {
+        for sheet in &mut self.all {
+            if let Some(previous) = sheet.previous_until.take().filter(|_| abandoned) {
+                sheet.until = previous;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -833,6 +862,8 @@ struct Sheet {
     has: Option<Arc<Pane>>,
     /// The present that read it last ([`Air`]); [`u64::MAX`]: the one that is made now.
     until: u64,
+    /// Its reader before the current recording reserved it (which may still be in flight).
+    previous_until: Option<u64>,
 }
 
 // SAFETY: `at` is the buffer's own memory, which anybody may write who has the sheet.
@@ -872,6 +903,7 @@ impl Sheet {
             sheets.all.push(sheet);
             sheets.all.last_mut().ok_or("no sheet")?
         };
+        sheet.previous_until.get_or_insert(sheet.until);
         sheet.until = u64::MAX;
         // SAFETY: a plain question.
         Ok(unsafe { sheet.buffer.GetGPUVirtualAddress() } + sheet.offset as u64)
@@ -880,7 +912,7 @@ impl Sheet {
     fn new(device: &ID3D12Device, pane: &Arc<Pane>) -> Result<Sheet, String> {
         let texels = pane.texels.len();
         let (buffer, at) = Self::upload(device, 4 * texels.max(1) as u64)?;
-        let mut sheet = Sheet { buffer, offset: 0, at, texels, has: None, until: 0 };
+        let mut sheet = Sheet { buffer, offset: 0, at, texels, has: None, until: 0, previous_until: None };
         sheet.write(pane)?;
         Ok(sheet)
     }
@@ -936,8 +968,8 @@ enum By {
 
 /// One list, and what it needs until it has run.
 struct Flight {
-    allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
+    allocator: ID3D12CommandAllocator,
     /// The signal behind it, and in whose queue it was.
     until: u64,
     by: By,
@@ -995,13 +1027,15 @@ struct Air {
     all: Vec<Flight>,
     /// Those that only compute.
     beside: Vec<Flight>,
+    /// The recording that has not been submitted: its slot and whether it only computes.
+    recording: Option<(usize, bool)>,
 }
 
 impl Air {
     fn new(device: &ID3D12Device) -> Result<Air, String> {
         // SAFETY: a plain creation.
         let fence = || unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"));
-        Ok(Air { fences: [fence()?, fence()?, fence()?, fence()?], n: 0, last: [0; 4], all: Vec::new(), beside: Vec::new() })
+        Ok(Air { fences: [fence()?, fence()?, fence()?, fence()?], n: 0, last: [0; 4], all: Vec::new(), beside: Vec::new(), recording: None })
     }
 
     /// The last number one of the queues has come to.
@@ -1062,6 +1096,23 @@ impl Air {
         Ok(())
     }
 
+    /// A recording abandoned before ExecuteCommandLists never used its allocator on the card. Replace both objects in the same slot:
+    /// a partial list may not close successfully, and a list whose Close failed cannot be reset. Keep its prior, completed signal.
+    fn discard_recording(&mut self, device: &ID3D12Device) -> Result<bool, String> {
+        let Some((i, beside)) = self.recording else { return Ok(false) };
+        let (all, kind) = if beside { (&mut self.beside, D3D12_COMMAND_LIST_TYPE_COMPUTE) } else { (&mut self.all, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        let f = &mut all[i];
+        let mut replacement = Flight::new(device, kind)?;
+        (replacement.until, replacement.by) = (f.until, f.by);
+        let Flight { list, allocator, pictures, keeps, holds, .. } = std::mem::replace(f, replacement);
+        drop(list);
+        drop(allocator);
+        drop((pictures, keeps, holds));
+        super::work::window_discarded(Self::clock(i, beside));
+        self.recording = None;
+        Ok(true)
+    }
+
     /// An open list: its place.
     fn open(&mut self, device: &ID3D12Device) -> Result<usize, String> {
         self.opened(device, false)
@@ -1069,6 +1120,7 @@ impl Air {
 
     /// The same with one that only computes, if `beside`: its place among those.
     fn opened(&mut self, device: &ID3D12Device, beside: bool) -> Result<usize, String> {
+        self.discard_recording(device)?;
         let done = [By::Engine, By::Window, By::Beside, By::End].map(|by| self.done(by));
         let (all, kind) = if beside { (&mut self.beside, D3D12_COMMAND_LIST_TYPE_COMPUTE) } else { (&mut self.all, D3D12_COMMAND_LIST_TYPE_DIRECT) };
         let oldest = (0..all.len()).min_by_key(|&i| all[i].until);
@@ -1090,6 +1142,7 @@ impl Air {
             f.allocator.Reset().map_err(err("the present's list again"))?;
             f.list.Reset(&f.allocator, None).map_err(err("the present's list again"))?;
         }
+        self.recording = Some((i, beside));
         super::work::window_begins(&f.list, Self::clock(i, beside), beside);
         Ok(i)
     }
@@ -1101,14 +1154,24 @@ impl Air {
 
     /// The list at `i` goes to the card, in the queue of `by` (one that only computes, if that is [`By::Beside`]).
     fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, by: By) -> Result<(), String> {
-        let f = if by == By::Beside { &mut self.beside[i] } else { &mut self.all[i] };
-        (f.until, f.by) = (self.n + 1, by);
-        super::work::window_ends(&f.list, Self::clock(i, by == By::Beside));
-        // SAFETY: a list of ours, closed here; what it uses is kept with it.
-        unsafe {
-            f.list.Close().map_err(err("the present's list closes"))?;
-            queue.ExecuteCommandLists(&[Some(f.list.cast().map_err(err("the present's list"))?)]);
+        let beside = by == By::Beside;
+        if self.recording != Some((i, beside)) {
+            return Err("the present's list is not recording".into());
         }
+        let f = if beside { &mut self.beside[i] } else { &mut self.all[i] };
+        let list: ID3D12CommandList = f.list.cast().map_err(err("the present's list"))?;
+        super::work::window_ends(&f.list, Self::clock(i, beside));
+        #[cfg(test)]
+        if FAIL_NEXT_PRESENT_CLOSE.replace(false) {
+            return Err("injected present close failure".into());
+        }
+        // SAFETY: a list of ours, closed here; what it uses is kept with it.
+        unsafe { f.list.Close().map_err(err("the present's list closes"))? };
+        // After this boundary the recording must never be discarded, even if the subsequent signal fails.
+        self.recording = None;
+        (f.until, f.by) = (self.n + 1, by);
+        // SAFETY: the list is closed and its resources are kept until its signal.
+        unsafe { queue.ExecuteCommandLists(&[Some(list)]) };
         self.signal(queue, by).map(drop)
     }
 }
@@ -1385,6 +1448,7 @@ impl PanelSlots {
             for sheet in &mut sheets.all {
                 sheet.has = None;
                 sheet.until = 0;
+                sheet.previous_until = None;
             }
         } else {
             let (buffer, cpu) = Sheet::upload(device, PANEL_PAGE as u64)?;
@@ -1395,7 +1459,7 @@ impl PanelSlots {
             // SAFETY: the first SHEET_OFFSET bytes belong to the disjoint CBV slots below.
             let at = unsafe { cpu.byte_add(SHEET_OFFSET) };
             sheets.all.push(Sheet {
-                buffer: buffer.clone(), offset: SHEET_OFFSET, at, texels: (PANEL_PAGE - SHEET_OFFSET) / 4, has: None, until: 0,
+                buffer: buffer.clone(), offset: SHEET_OFFSET, at, texels: (PANEL_PAGE - SHEET_OFFSET) / 4, has: None, until: 0, previous_until: None,
             });
             self.pages.push((buffer, cpu as usize));
             self.shared = true;
