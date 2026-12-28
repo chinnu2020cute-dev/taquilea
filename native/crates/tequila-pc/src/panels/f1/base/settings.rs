@@ -327,6 +327,7 @@ pub(crate) const DARNERS: &[Setting] = &[
             c("ru", 9.0),
             c("it", 10.0),
             c("cs", 11.0),
+            c("vi", 12.0),
         ],
         when: When::Now,
         env: Some("LARP_LANGUAGE"),

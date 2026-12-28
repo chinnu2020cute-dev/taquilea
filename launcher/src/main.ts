@@ -7,7 +7,7 @@ import tequilaLogoUrl from './assets/tequila-logo.png'
 import cinemaStageUrl from './assets/cinema-stage.jpg'
 import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
-import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
+import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, t, watchDom } from './i18n'
 import { initPicker } from './picker/picker'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
@@ -989,12 +989,12 @@ const PREPARE_SHADERS_HINT = 'Translate and cache the game\'s shaders ahead of p
 const PREPARE_NATIVE_SHADERS_HINT = 'Convert the game\'s shaders and build native pipelines ahead of play'
 
 function getPageTitleHtml(): string {
-  if (tab === 'Setup') return 'PC <b>Setup</b>'
+  if (tab === 'Setup') return t('PC <b>Setup</b>')
   if (tab !== 'Play') return esc(tab)
   if (gameRuns()) return 'Playing'
-  if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
-  if (!ready) return 'Set up <b>TEQUILA</b>'
-  return 'Ready to <b>play</b>'
+  if (process?.active && process.kind === 'shaders') return t('Preparing <b>shaders</b>')
+  if (!ready) return t('Set up <b>TEQUILA</b>')
+  return t('Ready to <b>play</b>')
 }
 
 function getTopbarSubtitle(): string {
