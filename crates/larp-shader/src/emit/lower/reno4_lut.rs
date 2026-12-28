@@ -14,9 +14,10 @@ impl Lower<'_> {
     }
 
     pub(super) fn hdr_static_byte_buf(&mut self, src: &Source) -> Result<(V, V), Why> {
-        // Host planners must materialize both static buffers, even if the
-        // corresponding guest loads were optimized out of the fallback.
-        self.note_slot(src);
+        // Preserve the short address for raw reads of constant records.
+        // note_slot would turn these into CBV descriptor indices, which
+        // cannot be used as ByteAddressBuffer SRVs by the LUT/calibration.
+        // The output UAV still goes through listed() below.
         let entry = self.hdr_static_table_entry(src)?;
         let (_, slot, _) = self.in_heap(entry);
         // A materialized raw view may begin 4, 8 or 12 bytes early.
