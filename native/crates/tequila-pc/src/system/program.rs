@@ -271,7 +271,7 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     let row = table + i * SECTION;
     set(&mut out, row + 8, &section.virtual_size.max(end + RELOCATION - section.rva).to_le_bytes());
 
-    // The headers. (No checksum: Windows asks for one of drivers only.)
+    // The headers.
     set(&mut out, file + 2, &((count + 2) as u16).to_le_bytes());
     let size = code.at().next_multiple_of(section_align);
     for (at, value) in [(layout::OPT_ADDRESS_OF_ENTRY_POINT, code.rva), (56, size), (layout::OPT_CHECKSUM, 0)] {
@@ -290,6 +290,8 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
         set(&mut out, entry + 4, &len.to_le_bytes());
     }
     set(&mut out, relocations + 4, &(bytes + RELOCATION).to_le_bytes());
+    let checksum = pe_checksum(&out, opt + layout::OPT_CHECKSUM);
+    set(&mut out, opt + layout::OPT_CHECKSUM, &checksum.to_le_bytes());
 
     // Read back as any reader of such files would.
     let made = ImageInfo::parse(&out).map_err(|e| format!("the program made does not read back: {e}"))?;
@@ -299,6 +301,21 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     }
     let from_windows = made.import_count() - 1;
     Ok(Made { bytes: out, from_windows, from_us: info.import_count() - from_windows })
+}
+
+/// Computes the standard Windows PE header checksum (matching `imagehlp::CheckSumMappedFile`),
+/// treating the 4-byte `OptionalHeader.CheckSum` field at `checksum_offset` as zero.
+fn pe_checksum(bytes: &[u8], checksum_offset: usize) -> u32 {
+    let mut sum = 0u32;
+    for (index, chunk) in bytes.chunks(2).enumerate() {
+        let offset = index * 2;
+        let byte = |at: usize, value: u8| if (checksum_offset..checksum_offset + 4).contains(&at) { 0 } else { value };
+        let word = u16::from_le_bytes([byte(offset, chunk[0]), byte(offset + 1, chunk.get(1).copied().unwrap_or(0))]);
+        sum += u32::from(word);
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum.wrapping_add(bytes.len() as u32)
 }
 
 /// The process's program, when it is one of [`make`]'s.
@@ -573,5 +590,35 @@ mod tests {
     #[ignore = "needs the game's exe"]
     fn the_games_exe_becomes_a_program_windows_maps() {
         check(&std::fs::read(std::env::var("TEQUILA_TEST_PROGRAM").unwrap()).unwrap());
+    }
+
+    #[test]
+    fn checksum_in_made_program_matches_imagehlp() {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+        let original = small_program();
+        let made = make(&original, [7; 32], "Seven (d7)", &windows_has).unwrap();
+        let opt = layout::optional_header_offset(&made.bytes).unwrap();
+        let stored = read_u32(&made.bytes, opt + layout::OPT_CHECKSUM).unwrap();
+        assert_ne!(stored, 0);
+
+        let lib: Vec<u16> = "imagehlp.dll\0".encode_utf16().collect();
+        // SAFETY: system library loaded strictly from System32 and freed before return.
+        let module = unsafe { LoadLibraryExW(lib.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        assert!(!module.is_null(), "imagehlp.dll could not be loaded");
+        type CheckSumMappedFileFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut u32, *mut u32) -> *mut std::ffi::c_void;
+        // SAFETY: `CheckSumMappedFile` signature from `imagehlp.h`.
+        let func = unsafe { GetProcAddress(module, c"CheckSumMappedFile".as_ptr().cast()) }.expect("CheckSumMappedFile export");
+        // SAFETY: verified export ABI.
+        let checksum_mapped: CheckSumMappedFileFn = unsafe { std::mem::transmute(func) };
+        let mut buf = made.bytes.clone();
+        let (mut header_sum, mut check_sum) = (0u32, 0u32);
+        // SAFETY: `buf` is a live buffer of `buf.len()` bytes holding a valid PE image.
+        let nt = unsafe { checksum_mapped(buf.as_mut_ptr().cast(), buf.len() as u32, &mut header_sum, &mut check_sum) };
+        // SAFETY: loaded above in this test.
+        unsafe { FreeLibrary(module) };
+        assert!(!nt.is_null());
+        assert_eq!(header_sum, stored);
+        assert_eq!(stored, check_sum);
     }
 }
