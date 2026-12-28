@@ -57,19 +57,18 @@ fn title_optimizations_default_on_for_bit_exact_levers_and_respect_opt_outs() {
 }
 
 // VODKA v0.7.7 1e913fe (skuzadev, GPL-3.0-or-later). TerminateProcess
-// bypasses the LLVM profile runtime's normal exit handler.
-#[cfg(feature = "pgo-flush")]
+// bypasses the LLVM profile runtime's normal exit handler. In every build, as
+// `larp_core::pgo` explains: an ordinary one leaves at the first line.
 fn start_pgo_flusher() {
-    unsafe extern "C" {
-        fn __llvm_profile_write_file() -> i32;
+    if larp_core::pgo::write_profile().is_none() {
+        return;
     }
     let started = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
         let _policy = larp_core::thread_policy::apply_background_thread("pgo-flush");
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
-            // SAFETY: -Cprofile-generate links the matching LLVM profile runtime.
-            let rc = unsafe { __llvm_profile_write_file() };
-            tracing::info!(rc, "pgo: flushed LLVM profile data");
+            let rc = larp_core::pgo::write_profile();
+            tracing::info!(?rc, "pgo: flushed LLVM profile data");
         }
     });
     if let Err(error) = started {
@@ -573,7 +572,6 @@ fn before_the_device(temp: &Path) {
     if larp_core::thread_policy::soft_background_enabled() {
         larp_gpu::on_background_thread(background_worker);
     }
-    #[cfg(feature = "pgo-flush")]
     start_pgo_flusher();
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.

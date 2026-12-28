@@ -151,16 +151,8 @@ fn last_things() {
 /// The process ends at once. (In good order the drivers in it would clean up first: that takes seconds, is of no use to anybody, and may fail.)
 pub(crate) fn gone(code: u32) -> ! {
     // TerminateProcess bypasses the profile runtime's normal exit handler.
-    #[cfg(feature = "pgo-flush")]
-    {
-        unsafe extern "C" {
-            fn __llvm_profile_write_file() -> i32;
-        }
-        // SAFETY: provided by LLVM in the instrumented build. No arguments or borrowed data.
-        let result = unsafe { __llvm_profile_write_file() };
-        if result != 0 {
-            tracing::warn!(result, "could not flush the LLVM profile before termination");
-        }
+    if let Some(result @ (..0 | 1..)) = larp_core::pgo::write_profile() {
+        tracing::warn!(result, "could not flush the LLVM profile before termination");
     }
     larp_core::logging::written();
     // SAFETY: this process; nothing runs on after it.

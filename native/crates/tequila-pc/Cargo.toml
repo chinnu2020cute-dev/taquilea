@@ -7,10 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-# Requires the LLVM profiling runtime supplied by -Cprofile-generate.
-pgo-flush = []
-
 [dependencies]
 blake3.workspace = true
 tequila-input.workspace = true
