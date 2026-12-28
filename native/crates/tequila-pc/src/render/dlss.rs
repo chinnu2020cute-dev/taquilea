@@ -1269,21 +1269,22 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let mut done = None;
             let record = |list: &ID3D12GraphicsCommandList7| {
                 let _one = held(&ONE);
-                let between = sharpen::between(&renderer.device, &out, output);
-                turn_pair(list, [Some(&out.resource), between.as_ref()], Is::Home, Is::Written);
+                let prepared = sharpen::between(&renderer.device, &out, output, hdr);
+                let between = prepared.as_ref().map(|p| &p.texture);
+                turn_pair(list, [Some(&out.resource), between], Is::Home, Is::Written);
                 let told = Told {
                     color: &color,
                     depth: &depth,
                     vectors: &vectors,
                     exposure: exposure.as_ref(),
                     mask: guides.mask,
-                    out: between.as_ref().unwrap_or(&out.resource),
+                    out: between.unwrap_or(&out.resource),
                     render,
                     numbers: &numbers,
                     reset: false,
                 };
                 let told = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
-                sharpen::finish(&renderer.device, list, between.as_ref(), &out, output, hdr, told.is_ok());
+                sharpen::finish(&renderer.device, list, prepared.as_ref(), &out, told.is_ok());
                 done = Some(told);
             };
             // SAFETY: the caller's.
@@ -1368,8 +1369,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         // block behind the worker that is building SR for a later frame.
         let mut one = (!plainly).then(|| held(&ONE));
         // (To be sharpened, the picture goes into a texture of ours first.)
-        let between = sharpen::between(&renderer.device, &out, output);
-        turn_pair(list, [Some(&out.resource), between.as_ref()], Is::Home, Is::Written);
+        let prepared = sharpen::between(&renderer.device, &out, output, hdr);
+        let between = prepared.as_ref().map(|p| &p.texture);
+        turn_pair(list, [Some(&out.resource), between], Is::Home, Is::Written);
         let clean = if plainly { [None, None] } else { dlss_inputs::clean(&renderer.device, &batch, [(&color, render), (&vectors, area)]) };
         // What both of its kinds are told; the answer of the library.
         let make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>| {
@@ -1379,7 +1381,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 vectors: clean[1].as_ref().unwrap_or(&vectors.resource),
                 exposure: exposure.as_ref().map(|t| &t.resource),
                 mask,
-                out: between.as_ref().unwrap_or(&out.resource),
+                out: between.unwrap_or(&out.resource),
                 render,
                 numbers: &numbers,
                 reset: reset || fresh,
@@ -1410,7 +1412,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             if plainly || cold {
-                let (to, format) = (between.as_ref().unwrap_or(&out.resource), super::passes::plain(DXGI_FORMAT(out.format as i32)));
+                let (to, format) = (between.unwrap_or(&out.resource), super::passes::plain(DXGI_FORMAT(out.format as i32)));
                 if dlss_inputs::large(&renderer.device, list, &color, (to, format), render, output) {
                     // (What comes next begins anew.)
                     asked.last = None;
@@ -1452,7 +1454,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             asked.last = done.is_ok().then_some(false);
             done
         })();
-        sharpen::finish(&renderer.device, list, between.as_ref(), &out, output, hdr, made.is_ok());
+        sharpen::finish(&renderer.device, list, prepared.as_ref(), &out, made.is_ok());
         if made.is_ok() {
             inputs = super::generate::copied(list, &depth, &vectors, said);
         }
