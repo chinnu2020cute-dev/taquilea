@@ -286,18 +286,83 @@ pub(super) struct Near {
     count: u32,
 }
 
+/// Retired addresses and the unused tail, in granules. A fragmented reservation can have
+/// thousands of gaps. Find the shortest fit without walking all of them under the backing lock.
+/// Adapted from VODKA Continued a8aa6760 / tikD1337 Darner #1237 (GPL-3.0-or-later).
+struct ShortRanges {
+    /// Keep the free tail out of the tree so linear growth and rollback need no tree changes.
+    tail: u32,
+    by_size: BTreeSet<(u32, u32)>,
+    /// Each hole marks both ends with its length. All other entries are zero.
+    /// Even the largest reservation needs just 64 KiB for these marks.
+    ends: Box<[u32]>,
+}
+
+impl ShortRanges {
+    fn new(granules: u32) -> Self {
+        Self { tail: 0, by_size: BTreeSet::new(), ends: vec![0; granules as usize].into_boxed_slice() }
+    }
+
+    fn insert(&mut self, at: u32, len: u32) {
+        self.ends[at as usize] = len;
+        self.ends[(at + len - 1) as usize] = len;
+        self.by_size.insert((len, at));
+    }
+
+    fn remove(&mut self, at: u32, len: u32) {
+        self.by_size.remove(&(len, at));
+        self.ends[at as usize] = 0;
+        self.ends[(at + len - 1) as usize] = 0;
+    }
+
+    fn take(&mut self, count: u32) -> Option<u32> {
+        if count == 0 {
+            return None;
+        }
+        let hole = self.by_size.range((count, 0)..).next().copied();
+        let remaining = self.ends.len() as u32 - self.tail;
+        if remaining >= count && hole.is_none_or(|(len, _)| remaining < len) {
+            let at = self.tail;
+            self.tail += count;
+            return Some(at);
+        }
+        let (len, at) = hole?;
+        self.remove(at, len);
+        if len > count {
+            self.insert(at + count, len - count);
+        }
+        Some(at)
+    }
+
+    fn give(&mut self, at: u32, count: u32) {
+        let end = at + count;
+        let left = if at == 0 { 0 } else { self.ends[at as usize - 1] };
+        if left != 0 {
+            self.remove(at - left, left);
+        }
+        if end == self.tail {
+            self.tail = at - left;
+            return;
+        }
+        let right = self.ends[end as usize];
+        if right != 0 {
+            self.remove(end, right);
+        }
+        self.insert(at - left, left + count + right);
+    }
+}
+
 /// Second addresses, below [`SHORT`].
 struct Second {
-    /// Our stretch of addresses: its beginning and its granules, and how many were ever used.
+    /// Our stretch of addresses: its beginning and its granules.
     from: u64,
     granules: u32,
-    used: u32,
     /// The first of them for some granules in a row (the first one's number and how many).
     of: HashMap<(u64, u32), u32>,
     /// All of them that show a granule.
     at: HashMap<u64, Vec<u32>>,
-    /// Free again, by how many in a row.
-    free: HashMap<u32, Vec<u32>>,
+    /// Contiguous runs in granules, shared by aliases and permanent copies.
+    free: ShortRanges,
 }
 
 #[derive(Default)]
@@ -799,7 +864,7 @@ fn low_addresses() -> Option<Second> {
         if at != 0 {
             // (Reservations begin on granules.)
             let granules = (bytes / GRANULE) as u32;
-            return Some(Second { from: at, granules, used: 0, of: HashMap::new(), at: HashMap::new(), free: HashMap::new() });
+            return Some(Second::new(at, granules));
         }
     }
     None
@@ -813,12 +878,38 @@ impl Drop for Space {
 
 impl Drop for Second {
     fn drop(&mut self) {
+        if self.from == 0 {
+            return;
+        }
         // SAFETY: our own reservation, with nothing committed in it.
         let _ = unsafe { VirtualFree(self.from as *mut _, 0, MEM_RELEASE) };
     }
 }
 
 impl Second {
+    fn new(from: u64, granules: u32) -> Self {
+        Self {
+            from,
+            granules,
+            of: HashMap::new(),
+            at: HashMap::new(),
+            free: ShortRanges::new(granules),
+        }
+    }
+
+    fn permanent(&mut self, count: u64) -> Option<u32> {
+        self.free.take(count.try_into().ok()?)
+    }
+
+    fn name(&mut self, first: u64, count: u32) -> Option<u32> {
+        let n = self.free.take(count)?;
+        self.of.insert((first, count), n);
+        for k in 0..count {
+            self.at.entry(first + u64::from(k)).or_default().push(n + k);
+        }
+        Some(n)
+    }
+
     /// The memory behind a granule is gone: so are the second addresses with it. How many granules of them.
     fn forget(&mut self, granule: u64) -> u64 {
         let mut gone = 0;
@@ -830,7 +921,7 @@ impl Second {
                 break;
             };
             self.of.remove(&(first, count));
-            self.free.entry(count).or_default().push(from);
+            self.free.give(from, count);
             for (k, g) in (first..first + u64::from(count)).enumerate() {
                 if let Some(all) = self.at.get_mut(&g) {
                     all.retain(|&m| m != from + k as u32);
@@ -2080,12 +2171,14 @@ impl Space {
         let count = bytes.div_ceil(GRANULE);
         let mut b = self.lock();
         let second = b.second.as_mut().ok_or("no low addresses are to be had")?;
-        if u64::from(second.used) + count > u64::from(second.granules) {
+        let Some(at) = second.permanent(count) else {
             return Err(format!("{} MiB of low addresses are too few", u64::from(second.granules) * GRANULE >> 20));
+        };
+        let short = second.from + u64::from(at) * GRANULE;
+        if let Err(why) = self.window(short / STEP) {
+            second.free.give(at, count as u32);
+            return Err(why);
         }
-        let short = second.from + u64::from(second.used) * GRANULE;
-        self.window(short / STEP)?;
-        second.used += count as u32;
         Ok(Near { short, count: count as u32 })
     }
 
@@ -2186,25 +2279,16 @@ impl Space {
             known(n);
             return place(n);
         }
-        let n = match second.free.get_mut(&count).and_then(Vec::pop) {
-            Some(n) => n,
-            None if second.used + count <= second.granules => {
-                second.used += count;
-                second.used - count
-            }
-            None => return None,
-        };
+        self.window(window).ok()?;
+        let n = second.name(first, count)?;
         let mut runs = Vec::new();
         for (k, g) in (first..first + u64::from(count)).enumerate() {
-            second.at.entry(g).or_default().push(n + k as u32);
             // (Without memory yet: it is shown here too as soon as it has some.)
             if let Some(&(heap, tile)) = b.places.get(&g) {
                 runs.push(Run { window, earlier: 0, to: ((from % STEP) / GRANULE) as u32 + n + k as u32, heap, from: tile, tiles: 1 });
             }
         }
-        second.of.insert((first, count), n);
         self.counts.second.fetch_add(u64::from(count), Relaxed);
-        self.window(window).ok()?;
         if !runs.is_empty() {
             self.map(b, runs).ok()?;
         }
@@ -3510,7 +3594,7 @@ mod tests {
         // Asked again, it keeps the same ones.
         assert_eq!(reserve_into(&early, || panic!("reserved twice")), Some((from, bytes)));
         let taken = take_or(&early, || panic!("the early ones were not used")).unwrap();
-        assert_eq!((taken.from, u64::from(taken.granules) * GRANULE, taken.used), (from, bytes, 0));
+        assert_eq!((taken.from, u64::from(taken.granules) * GRANULE, taken.free.tail), (from, bytes, 0));
         // They are gone from there: the next one asks for its own.
         let mut asked = 0;
         assert!(take_or(&early, || { asked += 1; None }).is_none() && asked == 1);
@@ -4172,5 +4256,87 @@ mod tests {
         drop(space);
         // SAFETY: our own allocation, no longer held by any OpenExistingHeapFromAddress heap.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.expect("freed");
+    }
+
+    #[test]
+    fn short_ranges_join_and_split_without_moving_live_addresses() {
+        let mut s = Second::new(0, 5);
+        assert_eq!(s.name(9, 1), Some(0));
+        assert_eq!(s.name(20, 1), Some(1));
+        assert_eq!(s.name(30, 1), Some(2));
+        assert_eq!(s.name(40, 2), Some(3));
+        assert_eq!(s.free.take(1), None);
+        assert_eq!(s.forget(30), 1);
+        assert_eq!(s.forget(20), 1);
+        assert_eq!(s.free.take(3), None);
+        assert_eq!(s.free.take(2), Some(1));
+        assert_eq!(s.forget(41), 2);
+        assert_eq!(s.free.take(1), Some(3));
+        assert_eq!(s.free.take(1), Some(4));
+        assert_eq!(s.free.take(1), None);
+        assert_eq!(s.of[&(9, 1)], 0);
+    }
+
+    #[test]
+    fn short_ranges_fit_kept_copies_after_the_tail_runs_out() {
+        let mut s = Second::new(0, 65);
+        assert_eq!(s.permanent(1), Some(0));
+        for g in 0..64 {
+            assert!(s.name(g, 1).is_some());
+        }
+        for g in 0..64 {
+            assert_eq!(s.forget(g), 1);
+        }
+        assert_eq!(s.permanent(64), Some(1));
+        assert_eq!(s.free.take(1), None);
+    }
+
+    #[test]
+    fn short_ranges_recover_all_space_after_repeated_passes() {
+        let mut s = Second::new(0, 16);
+        for _ in 0..256 {
+            assert_eq!(s.name(10, 4), Some(0));
+            assert_eq!(s.name(12, 1), Some(4));
+            assert_eq!(s.name(20, 8), Some(5));
+            assert_eq!(s.forget(12), 5);
+            assert_eq!(s.forget(12), 0);
+            assert!(!s.at.contains_key(&10));
+            assert_eq!(s.free.take(6), None);
+            assert_eq!(s.forget(22), 8);
+            assert!(s.at.is_empty() && s.of.is_empty());
+            assert_eq!(s.name(50, 16), Some(0));
+            assert_eq!(s.free.take(1), None);
+            assert_eq!(s.forget(50), 16);
+        }
+    }
+
+    #[test]
+    fn short_ranges_choose_the_smallest_fit_and_return_a_failed_reservation() {
+        let mut s = Second::new(0, 10);
+        assert_eq!(s.name(1, 4), Some(0));
+        assert_eq!(s.name(5, 1), Some(4));
+        assert_eq!(s.name(6, 2), Some(5));
+        assert_eq!(s.name(8, 1), Some(7));
+        assert_eq!(s.forget(1), 4);
+        assert_eq!(s.forget(6), 2);
+        let at = s.permanent(2).unwrap();
+        assert_eq!(at, 5);
+        assert_eq!(s.forget(5), 1);
+        assert_eq!(s.forget(8), 1);
+        assert_eq!(s.permanent(6), None);
+        s.free.give(at, 2);
+        assert_eq!(s.permanent(10), Some(0));
+        assert_eq!(s.permanent(1), None);
+    }
+
+    #[test]
+    fn short_ranges_reject_oversized_requests_without_losing_room() {
+        let mut s = Second::new(0, 16);
+        assert_eq!(s.permanent(1), Some(0));
+        assert_eq!(s.free.take(u32::MAX), None);
+        assert_eq!(s.permanent(u64::MAX), None);
+        assert_eq!(Second::new(0, 0).permanent(1), None);
+        assert_eq!(s.free.take(0), None);
+        assert_eq!(s.free.take(15), Some(1));
     }
 }
