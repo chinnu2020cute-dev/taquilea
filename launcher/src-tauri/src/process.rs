@@ -1399,6 +1399,7 @@ impl Runner {
             if details {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
             }
+            let unlocker = loads_mfg_unlocker(&first);
             let result = runner.run(first, &config, &root, &mut output);
             embed_stop.store(true, Ordering::Relaxed);
             if let Some(Some(handle)) = embed_watcher {
@@ -1444,7 +1445,7 @@ impl Runner {
                         {
                             reason.into()
                         } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
+                            diagnose_exit(kind, &report, &root, &config.paths.data_dir, unlocker)
                         }
                     }
                     Err(error) => {
@@ -1763,7 +1764,14 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
     lines[start..].join("\n")
 }
 
-fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+/// Whether this start loads the MFG-Unlocker. The option alone does not tell: XeSS
+/// Frame Generation and a missing Streamline leave it out.
+fn loads_mfg_unlocker(child: &Command) -> bool {
+    child.get_envs().any(|(key, value)| key == "LARP_MFG_UNLOCKER" && value.is_some())
+}
+
+/// `unlocker`: [`loads_mfg_unlocker`] of the run, so nobody is told to turn off what was off.
+fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path, unlocker: bool) -> String {
     if let Some(reason) = report.removal_reason {
         return removal_message(reason, report.exit.code());
     }
@@ -1784,7 +1792,7 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    diagnose_exit_code(kind, report.exit.code(), &tail)
+    diagnose_exit_code(kind, report.exit.code(), &tail, unlocker)
 }
 
 /// `tequila.exe` ended by itself and said why (exit code 1).
@@ -1855,7 +1863,7 @@ fn removal_message(reason: u32, exit: Option<i32>) -> String {
     format!("{name} 0x{reason:08X}{wrapper}. Please keep the latest log from Console → Open Logs Folder. Include the error, GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.")
 }
 
-fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
+fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker: bool) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
@@ -1882,11 +1890,13 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             } else if lower.contains("nvgpucomp64.dll") {
                 "Crash (0xC0000005 in NVIDIA shader compiler): Update or roll back your NVIDIA driver and clear the shader cache folder.".into()
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
-                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
+                let off = if unlocker { "Built-in MFG-Unlocker or Frame Generation" } else { "Frame Generation" };
+                format!("Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off {off}, and update your NVIDIA driver.")
             } else if lower.contains("larp-image-") {
                 "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
             } else {
-                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                let first = if unlocker { "Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure" } else { "Ensure" };
+                format!("Crash (0xC0000005 access violation): {first} Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.")
             }
         }
         0xC000_0409 => {
@@ -1909,7 +1919,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
         }
-        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
+        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail, unlocker),
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which this title requires (RTX 20-series / RX 6000-series or newer).".into()
         }
@@ -1926,7 +1936,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
 /// component (driver, Streamline, frame generation). VK's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
-fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
+fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, unlocker: bool) -> String {
     let lower = crash_tail.to_ascii_lowercase();
     let thrown = crash_tail
         .lines()
@@ -1956,7 +1966,13 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
-        "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
+        if unlocker {
+            "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
+        } else {
+            "It came from DLSS / Frame Generation: turn off Frame Generation and update your NVIDIA driver."
+        }
+    } else if !unlocker {
+        "Update your GPU driver, try with Frame Generation off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
     } else {
         "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
     };
@@ -2206,15 +2222,15 @@ mod tests {
         lost.read_native("ERROR host GPU device removed; the card's device is gone: hung");
         let exit = command("cmd.exe").args(["/c", "exit 1"]).status().unwrap();
         let report = lost.report(exit);
-        assert!(diagnose_exit(Kind::Play, &report, Path::new("x"), Path::new("")).contains("stopped answering"));
+        assert!(diagnose_exit(Kind::Play, &report, Path::new("x"), Path::new(""), true).contains("stopped answering"));
         let mut cannot = Findings::default();
         cannot.read_native("ERROR tequila: the game cannot start: no render.pack ");
-        let message = diagnose_exit(Kind::Play, &cannot.report(exit), Path::new("x"), Path::new(""));
+        let message = diagnose_exit(Kind::Play, &cannot.report(exit), Path::new("x"), Path::new(""), true);
         assert_eq!(message, "The native version cannot start: no render.pack");
         let said = |lines: &[&str]| {
             let mut findings = Findings::default();
             lines.iter().for_each(|line| findings.read(line));
-            diagnose_exit(Kind::Play, &findings.report(exit), Path::new("x"), Path::new(""))
+            diagnose_exit(Kind::Play, &findings.report(exit), Path::new("x"), Path::new(""), true)
         };
         assert_eq!(said(&["Error: the first", "Error: no room on the drive"]), "Play stopped: no room on the drive");
         assert!(said(&["Error: The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"]).contains("Open Runtimes"));
@@ -2240,7 +2256,7 @@ mod tests {
     #[test]
     fn removal_reasons_survive_wrapper_exits_and_stale_crash_text() {
         for (code, label) in [(0x887a0005u32, "REMOVED"), (0x887a0006, "HUNG"), (0x887a0007, "RESET")] {
-            let direct = diagnose_exit_code(Kind::Play, Some(code as i32), "os error 1455");
+            let direct = diagnose_exit_code(Kind::Play, Some(code as i32), "os error 1455", true);
             assert!(direct.contains(label) && direct.contains(&format!("0x{code:08X}")));
             let line = format!("error: device removed; dxgi_removal_reason=0x{code:08x}; debug layer");
             assert_eq!(host_removal_reason(&line), Some(code));
@@ -2251,35 +2267,57 @@ mod tests {
                      "; dxgi_removal_reason=0x887a00055", "; dxgi_removal_reason=0x00000000"] {
             assert_eq!(host_removal_reason(line), None);
         }
-        let fail_fast = diagnose_exit_code(Kind::Play, Some(0xc0000409u32 as i32), "");
+        let fail_fast = diagnose_exit_code(Kind::Play, Some(0xc0000409u32 as i32), "", true);
         assert!(!fail_fast.contains("VRAM"));
     }
 
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
         let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail);
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, true);
         assert!(message.contains("0xE06D7363"), "{message}");
         assert!(message.contains("D3D12 XDXR Error:"), "{message}");
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "", true);
         assert!(message.contains("Update your GPU driver"), "{message}");
         assert!(!message.contains("exit code"), "{message}");
     }
 
     #[test]
     fn shader_prepare_crashes_get_their_own_advice() {
-        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "", true);
         assert!(message.contains("Prepare Shaders again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
     }
 
     #[test]
+    fn crash_advice_names_the_mfg_unlocker_only_if_it_was_loaded() {
+        // The report in #162 is the first of these: a fault in no module named here.
+        for (code, tail, still) in [
+            (0xC000_0005_u32, "", "pagefile is System Managed, and check crashes.log"),
+            (0xC000_0005, "at nvwgf2umx.dll+0x1", "Frame Generation, and update your NVIDIA driver"),
+            (0xE06D_7363, "at sl.dlss_g.dll+0x1", "Frame Generation and update your NVIDIA driver"),
+            (0xE06D_7363, "", "try with Frame Generation"),
+        ] {
+            let say = |unlocker| diagnose_exit_code(Kind::Play, Some(code as i32), tail, unlocker);
+            let (on, off) = (say(true), say(false));
+            assert!(on.contains("MFG-Unlocker") && on.contains(still), "{on}");
+            assert!(!off.contains("MFG-Unlocker") && off.contains(still), "{off}");
+        }
+        let mut child = command("cmd.exe");
+        assert!(!loads_mfg_unlocker(&child));
+        child.env("LARP_MFG_UNLOCKER", "MFGUnlocker.dll");
+        assert!(loads_mfg_unlocker(&child));
+        child.env_remove("LARP_MFG_UNLOCKER");
+        assert!(!loads_mfg_unlocker(&child));
+    }
+
+    #[test]
     fn exit_code_one_explains_runtimes_and_defender() {
-        let shaders = diagnose_exit_code(Kind::Shaders, Some(1), "");
+        let shaders = diagnose_exit_code(Kind::Shaders, Some(1), "", true);
         assert!(shaders.contains("Install Standard Runtimes"), "{shaders}");
         assert!(shaders.contains("Windows Defender"), "{shaders}");
         assert!(shaders.contains("click Play directly"), "{shaders}");
-        let play = diagnose_exit_code(Kind::Play, Some(1), "");
+        let play = diagnose_exit_code(Kind::Play, Some(1), "", true);
         assert!(play.contains("Install Standard Runtimes"), "{play}");
         assert!(play.contains("Windows Defender"), "{play}");
     }
