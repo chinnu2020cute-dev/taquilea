@@ -400,6 +400,11 @@ impl Pack {
         self.programs.binary_search_by(|e| e.key().cmp(&key)).ok()
     }
 
+    fn marked(&self, hash: u64, stage: Stage) -> bool {
+        super::hdr_hooks::accepts(hash, stage) && self.entry((hash, stage, USUAL))
+            .is_some_and(|e| self.read(e).as_ref().is_ok_and(|b| b.reno4))
+    }
+
     /// Program `hash` of `stage`; none where the pack does not have it or its binding data does not read ([`Self::program`] says which).
     pub fn find(&self, hash: u64, stage: Stage) -> Option<Program> {
         self.program(hash, stage).ok()
@@ -407,7 +412,7 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
-        if theirs::wanted(hash) && let Some(own) = self.second(hash, stage, TITLES) {
+        if theirs::wanted(hash) && !self.marked(hash, stage) && let Some(own) = self.second(hash, stage, TITLES) {
             return own;
         }
         let i = self.position((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
@@ -420,7 +425,7 @@ impl Pack {
     /// Exactly the code program() would select, including title overrides and
     /// binding validation, without taking another reference to the map or bindings.
     pub(super) fn code_len(&self, hash: u64, stage: Stage) -> Option<usize> {
-        if theirs::wanted(hash) && let Some(entry) = self.entry((hash, stage, TITLES)) {
+        if theirs::wanted(hash) && !self.marked(hash, stage) && let Some(entry) = self.entry((hash, stage, TITLES)) {
             self.read(entry).as_ref().ok()?;
             return Some(entry.code);
         }
@@ -439,6 +444,11 @@ impl Pack {
     }
 
     fn usual_code(&self, entry: &Entry) -> Code {
+        // The marked code and its extra cbuffer must stay together. An old native
+        // override would accept the layout but silently skip the LUT grade.
+        if self.read(entry).as_ref().is_ok_and(|b| b.reno4) {
+            return self.code(entry);
+        }
         let (hash, stage) = (entry.hash, entry.stage);
         self.other(hash, stage, "")
             .or_else(|| self.builtins.builtin_native(hash, stage, self.binding_bytes(entry)))
@@ -463,6 +473,9 @@ impl Pack {
     /// Program `hash` of `stage` in second form `form` ([`REFLECTIONS`] and on), with what that one binds, which may be other than what the usual
     /// form does. None where the pack has no such form, `Err` where its binding data does not read.
     pub fn second(&self, hash: u64, stage: Stage, form: u8) -> Option<Result<Program, String>> {
+        if form == TITLES && self.marked(hash, stage) {
+            return Some(self.program(hash, stage));
+        }
         let form = match form {
             _ if SECOND.contains(&form) => form,
             PROVE_FIRST | PROVE_PIXEL => {
@@ -490,6 +503,9 @@ impl Pack {
         let stage = entry.stage;
         entry.read.get_or_init(|| {
             let mut read = Bindings::read(self.binding_bytes(entry))?;
+            if read.reno4 && !super::hdr_hooks::accepts(entry.hash, stage) {
+                return Err("RenoDX constants on an unknown shader".into());
+            }
             if (entry.hash, stage, entry.form) == (FOG_WHOLE, Stage::Compute, USUAL) && fog_targets_mended() && mend_fog_targets(&mut read) {
                 tracing::info!("PC renderer: the pack is of an older Tequila, whose fog program {FOG_WHOLE:016x} wrote six of its pictures into each other's places: mended");
             }
@@ -507,7 +523,7 @@ impl Pack {
     /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
     /// `<hash>.<stage>-packed.dxil`.) None where the title's own runs in the place of one of ours: only ours is there packed.
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
-        if stage == Stage::Compute || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
+        if stage == Stage::Compute || self.marked(hash, stage) || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
             return None;
         }
         let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
