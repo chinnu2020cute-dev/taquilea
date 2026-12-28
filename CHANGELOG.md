@@ -24,11 +24,11 @@
 ## v0.8.0 (2026-12-28) — Smoother native version, Marketplace, new picture options, sound settings and settings search
 
 ### Native version: smoother and faster
-- **Fewer stutters on the first drives.** 659 more pipelines are compiled before play (by Ememas07 in #156), and a new version prepares its own programs once instead of compiling them while you play.
-- **No wait on a stuck pipeline.** When one has been compiling for more than half a minute, what it draws is left out until it is ready. Before, every frame waited for it anew (from Darner by trustno1-coder, brought by Ememas07).
+- **Fewer stutters on the first drives.** 659 more pipelines are compiled before play (by Marc Mas in #156), and a new version prepares its own programs once instead of compiling them while you play.
+- **No wait on a stuck pipeline.** When one has been compiling for more than half a minute, what it draws is left out until it is ready. Before, every frame waited for it anew (from Darner by trustno1-coder, brought by Marc Mas).
 - **Optimized GPU shaders:** 124 of the game's programs come in a shorter form that draws the same picture.
-- **Textures arrive sooner:** the threads that bring them to the card go before the engine's waiting workers (by Ememas07 in #153), and first views no longer wait behind finer levels.
-- **Memory goes back after a rush:** the buffers textures are loaded through are given back, also while others are in use (by Ememas07 in #155). A texture let go before it was loaded is no longer kept uncounted, so the memory limit holds (from Fidelity by 808squigg).
+- **Textures arrive sooner:** the threads that bring them to the card go before the engine's waiting workers (by Marc Mas in #153), and first views no longer wait behind finer levels.
+- **Memory goes back after a rush:** the buffers textures are loaded through are given back, also while others are in use (by Marc Mas in #155). A texture let go before it was loaded is no longer kept uncounted, so the memory limit holds (from Fidelity by 808squigg).
 - **Steadier frame times** after a late picture or a changed FPS limit, and less work for the processor.
 - **Less work with ray tracing off:** the engine's scene for the rays rests (from COROQ).
 - **8 GB cards:** Ray Reconstruction no longer switches on and off when memory is short, and texture streaming is tuned for them (#112).
@@ -39,16 +39,16 @@
 
 ### Picture
 - **RenoDX HDR**, next to HDR10: choose **Off**, **HDR10** or **RenoDX HDR** in the launcher, in the native version and in Classic. It rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. HDR10 stays as it was. Uses the tone mapping of RenoDX by clshortfuse.
-- **Yellow filter** (F10, native version and Classic): how much of the game's warm tint stays, from 100% (the game's own look, the default) to 0% (neutral). It applies at once and costs no performance (by Ememas07, from Beer by Beer-XOF).
-- **DLSS 5 neural rendering has four levels** on the Picture page of F10: Intensity, Local Structure, Local Tone and Skin Structure. The defaults are the model's own (by Ememas07, options from Beer).
+- **Yellow filter** (F10, native version and Classic): how much of the game's warm tint stays, from 100% (the game's own look, the default) to 0% (neutral). It applies at once and costs no performance (by Marc Mas, from Beer by Beer-XOF).
+- **DLSS 5 neural rendering has four levels** on the Picture page of F10: Intensity, Local Structure, Local Tone and Skin Structure. The defaults are the model's own (by Marc Mas, options from Beer).
 - **Sharp Sun & Night Shadows**, a new option in Settings → Graphics, off by default: sharper shadows from the sun with a wider range, and crisper shadows from lamps at night (by Peacerabbit).
-- **Steady Indirect Light** (native version, on by default): light coming from other surfaces no longer flashes with DLSS and DLAA, for example on the shelves in shops (by Ememas07, from Beer, Fidelity and Darner).
-- **Ray-traced reflections reach farther** in the native version: cars and people come into them from farther away, at every quality level (by Ememas07).
+- **Steady Indirect Light** (native version, on by default): light coming from other surfaces no longer flashes with DLSS and DLAA, for example on the shelves in shops (by Marc Mas, from Beer, Fidelity and Darner).
+- **Ray-traced reflections reach farther** in the native version: cars and people come into them from farther away, at every quality level (by Marc Mas).
 - **Sharper Textures**, a new option in Settings → Graphics for the native version, off by default: textures are loaded for the resolution of your screen and not for the smaller one DLSS or FSR works at. It uses more video memory.
 - **Experimental Path Tracing** now sits directly under Max Ray Tracing. **Lite** adds contact shadows and guides the reflections. **Full** adds shadows from the sun and light bouncing from surfaces. It needs the native version and DLSS Ray Reconstruction.
 - **Televisions and the beginning of a new game are no longer green** (from Darner and LMB).
 - **Clouds:** an older shader pack or folder no longer brings the blocks back.
-- **Native version:** a texture could show the wrong picture when the engine wrote a new view at the same moment (by albiiced, brought by Ememas07).
+- **Native version:** a texture could show the wrong picture when the engine wrote a new view at the same moment (by albiiced, brought by Marc Mas).
 
 ### AMD Radeon and Intel Arc: early support
 - **Tequila now supports AMD Radeon and Intel Arc cards, as early support.** It does not work on every card yet, and some cards can show picture faults: please report what you see. NVIDIA RTX stays the recommended choice.
@@ -57,37 +57,37 @@
 - **Shader pack:** the changes for AMD apply only to the cards that need them. NVIDIA and Intel cards keep the shaders they had.
 
 ### In the game
-- **Ray Reconstruction: Off, On or Force on**, in the launcher and in the F10 and F1 menus. **Force on** keeps it and Max Ray Tracing active on cards with less than 10 GB. It replaces the older switch in the launcher and takes your choice over (by Ememas07).
+- **Ray Reconstruction: Off, On or Force on**, in the launcher and in the F10 and F1 menus. **Force on** keeps it and Max Ray Tracing active on cards with less than 10 GB. It replaces the older switch in the launcher and takes your choice over (by Marc Mas).
 - **No mouse arrow over the game with Keyboard and mouse off.** It still shows in our own menus and while another program is in front.
 - **F9** starts as a thin strip in the corner. Press it again for a small card, and once more for the full panel.
 - **F3** switches DLSS 5 neural rendering on and off while you play.
-- **DualSense speaker:** all off, only the police radio, or all on. The radio now works alone, while phone and menus stay on your main output (by Ememas07).
-- **PlayStation triggers no longer vibrate while they zoom the map** (by Ememas07).
+- **DualSense speaker:** all off, only the police radio, or all on. The radio now works alone, while phone and menus stay on your main output (by Marc Mas).
+- **PlayStation triggers no longer vibrate while they zoom the map** (by Marc Mas).
 - **5.1 and 7.1 outputs** get surround sound and not headphone stereo (#103).
 - **Weather:** a weather cheat no longer stops the check that frees stuck weather (#108).
 - **The game's own pause menu is back as it was**, without entries for Trophies and the Tequila menu. **F1** still opens the Tequila menu.
 
 ### Mods
 - **Marketplace**, a new page in the launcher: add the address of a mod source, then browse, install, update and remove its mods. It comes without any source. A source on the web cannot reach into your own network, and one that does not answer no longer stops the update check of the others.
-- **Homestead** loads first in the native version, and the other mods wait until it has found the game (by albiiced and Ememas07 in #146).
+- **Homestead** loads first in the native version, and the other mods wait until it has found the game (by albiiced and Marc Mas in #146).
 - **GameInput mods and TrueKeys** are supported in the native version, and the log names a mod that switches off work on the processor (#77, #87, #93).
 - **VISE and other mod loaders** no longer take the low addresses the native version needs (#115).
-- **MFG-Unlocker 1.8.2** (by Ememas07 in #148). The launcher says when another version is installed and has a button for the update. Its menu no longer opens over the native version on the first start.
-- **For mod makers:** a mod can hear which Story Mode save was loaded or written (by albiiced and Ememas07 in #147).
+- **MFG-Unlocker 1.8.2** (by Marc Mas in #148). The launcher says when another version is installed and has a button for the update. Its menu no longer opens over the native version on the first start.
+- **For mod makers:** a mod can hear which Story Mode save was loaded or written (by albiiced and Marc Mas in #147).
 
 ### Launcher
-- **Search settings:** one field over all tabs of Settings, in your language and in English. **Ctrl+K** opens it from every page (by Ememas07 in #122).
+- **Search settings:** one field over all tabs of Settings, in your language and in English. **Ctrl+K** opens it from every page (by Marc Mas in #122).
 - **Settings → Sound** for the native version: output device, volume, mute in the background, speakers, latency, audio cores and real-time audio (from COROQ).
-- **Report a problem:** one click makes an anonymized .zip with logs, crash records, facts about your PC, your settings and the list of your mods, and copies it so you can paste it. Nothing is sent on its own, and it holds no saves, memory dumps, screenshots or game files (by Ememas07).
-- **A start that fails says why.** You see the error itself, or what to check when there is none (by Ememas07).
-- **A warning before Max Ray Tracing is lost:** when too little video memory is free, you choose before the start to force it on, play anyway or cancel (by Ememas07).
-- **Without Resizable BAR** the launcher tells you before Play what to change and where to check it (by Ememas07).
-- **A new folder plays without a visit to Runtimes:** the Direct3D 12 component is put in place on its own (by Ememas07).
+- **Report a problem:** one click makes an anonymized .zip with logs, crash records, facts about your PC, your settings and the list of your mods, and copies it so you can paste it. Nothing is sent on its own, and it holds no saves, memory dumps, screenshots or game files (by Marc Mas).
+- **A start that fails says why.** You see the error itself, or what to check when there is none (by Marc Mas).
+- **A warning before Max Ray Tracing is lost:** when too little video memory is free, you choose before the start to force it on, play anyway or cancel (by Marc Mas).
+- **Without Resizable BAR** the launcher tells you before Play what to change and where to check it (by Marc Mas).
+- **A new folder plays without a visit to Runtimes:** the Direct3D 12 component is put in place on its own (by Marc Mas).
 - **`--play`** starts the game with your saved settings and without the launcher's window (#97).
 - **The fog filter** can be set in the launcher and is kept from the start of the game.
 - **Moving saves** waits for an antivirus or OneDrive that has one open.
 - **The opening film** is the first thing you see. The page no longer shows before it.
-- **Taskbar icons** of the launcher and the native window are right again (by Ememas07).
+- **Taskbar icons** of the launcher and the native window are right again (by Marc Mas).
 - **Linux:** the scripts start `tequila.exe` (#25).
 - **Discord Rich Presence is off by default.** You turn it on in the launcher under Settings.
 
@@ -103,10 +103,10 @@
 - **On by default;** **Record trophies** on that page turns it off. It stays on your PC and has no link to an Xbox account.
 
 ### Fixed in both versions
-- **Fog and clouds:** one of our programs wrote its light into the wrong textures (found by Stervakim in #91, by Ememas07 in #95).
+- **Fog and clouds:** one of our programs wrote its light into the wrong textures (found by Stervakim in #91, by Marc Mas in #95).
 
 ### Fixed in the native version
-- **It starts with ray tracing off** (#55, #59, by Ememas07 in #96). It closed there with 0x80000003.
+- **It starts with ray tracing off** (#55, #59, by Marc Mas in #96). It closed there with 0x80000003.
 - **Series S: pitch-black shadows** (#55, by ssobii2 in #57, with pictures before and after). In that mode a program of the game wrote past the end of its list and wiped the settings of the light probes behind it. This may help with the white glare too, but that is not confirmed.
 - **Textures that were already gone** no longer stay in use by the graphics card, which could show wrong textures or end the game (by spidercraft in #60).
 - **Roads, walls and floors seen at a flat angle are sharp:** 16x anisotropic filtering on every surface texture (from Darner). `LARP_ANISO_ALL=0` goes back.
@@ -117,21 +117,21 @@
 - **Phone camera:** its picture is no longer too bright. The dark edges when aiming and driving fast follow your setting (from LMB).
 - **Loading screens and the main menu stop at 60 FPS,** so the graphics card no longer runs at full load there. The pause menu, the map and the game are not capped. `LARP_LOADING_FPS=0` turns it off.
 - **Frame Generation** starts once the picture is steady after a loading screen, and its panels are drawn right in borderless.
-- **Windows 10, and Windows 11 before 24H2:** the native version can start there with Resizable BAR on and Windows' Developer Mode on. The message says what is missing (#61, by Ememas07 in #67).
-- **RTX 20 and other cards Windows says no for:** NVIDIA's driver is asked for the memory too, without a setting (by Ememas07 in #67).
-- **PCs without Resizable BAR stay on the classic version,** which is much faster there. `LARP_PC_RENDER_SHARED=1` starts the native one anyway, at 7 to 15 FPS (by Ememas07 in #67).
+- **Windows 10, and Windows 11 before 24H2:** the native version can start there with Resizable BAR on and Windows' Developer Mode on. The message says what is missing (#61, by Marc Mas in #67).
+- **RTX 20 and other cards Windows says no for:** NVIDIA's driver is asked for the memory too, without a setting (by Marc Mas in #67).
+- **PCs without Resizable BAR stay on the classic version,** which is much faster there. `LARP_PC_RENDER_SHARED=1` starts the native one anyway, at 7 to 15 FPS (by Marc Mas in #67).
 - **PCs with two graphics cards:** the card that was checked is the one that is used.
-- **Cards under 10 GB:** Max Ray Tracing stays off where Ray Reconstruction would have to step aside for lack of memory. F10 shows if it is really on (by Ememas07 in #73).
+- **Cards under 10 GB:** Max Ray Tracing stays off where Ray Reconstruction would have to step aside for lack of memory. F10 shows if it is really on (by Marc Mas in #73).
 
 ### Mods
 - **New Mods page:** drop a `.zip`, a folder, a `.dll` or an `.asi` on it, or use **Add files…** and **Add folder…**. It asks before it replaces a file, says when a mod cannot load and why, and **Remove** keeps the mod in `mods\removed`.
-- **Mods made for the classic version, and VISE, load in the native one too** (by Ememas07 in #66).
-- **MFG Unlocker's dynamic mode** works in the native version, also with a DLSS preset of your choice (by Ememas07 in #74).
+- **Mods made for the classic version, and VISE, load in the native one too** (by Marc Mas in #66).
+- **MFG Unlocker's dynamic mode** works in the native version, also with a DLSS preset of your choice (by Marc Mas in #74).
 
 ### Controllers
 - **First-person shortcut** for controllers, off by default, in F10 of the native version: Square/X with D-Pad Down, L3 with R3, or a Steam grip (from LMB).
-- **Xbox controllers:** vibration follows the game's slider and no longer stays on (by Ememas07 in #66).
-- **PlayStation button pictures** corrected (by Ememas07 in #35).
+- **Xbox controllers:** vibration follows the game's slider and no longer stays on (by Marc Mas in #66).
+- **PlayStation button pictures** corrected (by Marc Mas in #35).
 - **A button that is stuck when the controller connects** is ignored until it is let go (from Darner).
 
 ### New options in the native version (F10, all off or neutral by default)
@@ -140,10 +140,10 @@
 
 ### Launcher
 - **Lists (resolution, aspect ratio, DLSS and the others) open in the look of the launcher,** no longer as a grey Windows list.
-- **Prepare Shaders works for the native version** (by Ememas07 in #52): prepare everything before you play.
+- **Prepare Shaders works for the native version** (by Marc Mas in #52): prepare everything before you play.
 - **Import from Previous TEQUILA**, in PC Setup: brings your saves, settings, keys, mods and compatible shaders from another folder. It only copies, and backs up what is there first.
 - **NVIDIA shader cache:** the button works on Windows accounts that are not administrators.
-- **Keybinds** opens even when `bindings.ini` has lines Tequila does not know, and keeps them (#54, by Ememas07 in #75 and timorjay in #70).
+- **Keybinds** opens even when `bindings.ini` has lines Tequila does not know, and keeps them (#54, by Marc Mas in #75 and timorjay in #70).
 - **All 14 translations** have the new texts.
 
 ### Not tested
@@ -194,7 +194,7 @@ Figures below were measured on one PC (RTX 4080 SUPER, Core i5-14600KF, 32 GB, 3
 - **DLSS neural rendering** waits longer before it tries again after a slowdown (from VK 0.9.2).
 
 ### Fixed
-- **Mods** (by Ememas07) load once the game is mapped and ready, instead of before it.
+- **Mods** (by Marc Mas) load once the game is mapped and ready, instead of before it.
 - **Ultrawide pause map** (by moistman7): the icons on the map keep their right shape instead of being stretched sideways.
 - **Ray Reconstruction** gets the right camera direction.
 - **Launcher** (by Katkat95): the top bar no longer overlaps in narrow windows, number fields are wide enough for their numbers, and the French update texts are complete.
@@ -215,7 +215,7 @@ Figures below were measured on one PC (RTX 4080 SUPER, Core i5-14600KF, 32 GB, 3
 - In French, the title "Ready to play" stays in English.
 
 ### Credits
-Thanks to **VIrage-bench**, **TrustNo1** (Darner), **skuza** / **skuzadev** (VK up to 0.9.2), **larp-more-better** (LMB up to 0.8.1), **CoinTosser** (Hustler), **MochaMishu** (LarpSandwich Native), **WaterFB** (PadLights), **Ememas07**, **CubanLegend**, **Katkat95**, and **moistman7**. See [ATTRIBUTION.md](ATTRIBUTION.md).
+Thanks to **VIrage-bench**, **TrustNo1** (Darner), **skuza** / **skuzadev** (VK up to 0.9.2), **larp-more-better** (LMB up to 0.8.1), **CoinTosser** (Hustler), **MochaMishu** (LarpSandwich Native), **WaterFB** (PadLights), **Marc Mas**, **CubanLegend**, **Katkat95**, and **moistman7**. See [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ## v0.6.0 (2026-12-23) — Max Ray Tracing, smoother play, less input lag, DualSense
 
@@ -228,8 +228,8 @@ Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-
 ### New
 - **Max Ray Tracing, sharper reflections (Beer RR by larp-more-better):** DLSS Ray Reconstruction gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail, and car windows and paint crawl with less noise while the camera turns. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Graphics. In game: F10. Off by default; the PS5 Pro preset turns it on for cards with 12 GB or more. It uses more video memory than Ray Reconstruction alone, so watch the memory line in F9 on a card with 8 GB.
 - **PS5 Pro preset:** Max Ray Tracing is on in it for cards with 12 GB or more. And it changes graphics options only now: frame generation, the FPS limit, Reflex, the view, draw distance, crowds and traffic, screen effects, sharpening and the overlay stay as you set them.
-- **DualSense haptics (by Ememas07)** over USB and Bluetooth, with the strength and the engine feel of the PS5 version. The **controller's speaker** plays phone calls, the police radio and interface sounds, with or without the cable. With headphones in the controller they stay on your normal sound output. Each has its own volume.
-- **Light bar and controller lights (by Ememas07):** the light bar no longer turns off or stays on one colour after switching windows, and DualSense and Xbox / other controllers have separate settings. RGB lights of other controllers such as GameSir work too (PadLights by WaterFB). Your own can be added in `PadLights.ini`.
+- **DualSense haptics (by Marc Mas)** over USB and Bluetooth, with the strength and the engine feel of the PS5 version. The **controller's speaker** plays phone calls, the police radio and interface sounds, with or without the cable. With headphones in the controller they stay on your normal sound output. Each has its own volume.
+- **Light bar and controller lights (by Marc Mas):** the light bar no longer turns off or stays on one colour after switching windows, and DualSense and Xbox / other controllers have separate settings. RGB lights of other controllers such as GameSir work too (PadLights by WaterFB). Your own can be added in `PadLights.ini`.
 - **Photo Mode pictures** are saved to `Pictures\Grand Theft Auto VI`, with HDR on too.
 - **Discord Rich Presence:** friends see that you are playing and what you are doing. It is on by default: Settings → Game & Paths → Discord Rich Presence turns it off.
 - **Portuguese (Portugal)** in the launcher, beside Portuguese (Brazil).
@@ -286,7 +286,7 @@ Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-
 - A few new launcher options are in English in some languages.
 
 ### Credits
-Thanks to **Ememas07** for the DualSense, light, photo and Discord work, to **larp-more-better** for Beer RR and the DualSense audio code, to **WaterFB** for PadLights, and to **skuza** and **skuzadev** (VK) for fixes adapted from v0.9.0 and v0.9.1. See [ATTRIBUTION.md](ATTRIBUTION.md).
+Thanks to **Marc Mas** for the DualSense, light, photo and Discord work, to **larp-more-better** for Beer RR and the DualSense audio code, to **WaterFB** for PadLights, and to **skuza** and **skuzadev** (VK) for fixes adapted from v0.9.0 and v0.9.1. See [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ## v0.5.2 (2026-12-21) — Less grain and flicker, fewer freezes
 

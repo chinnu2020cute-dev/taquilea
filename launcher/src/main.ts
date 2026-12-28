@@ -2942,7 +2942,7 @@ const CREDITS: [string, string][] = [
   ['Controller lights', 'PadLights (WaterFB)'],
   ['Ultrawide', 'VI-Ultrawide (outcome) · moistman7'],
   ['Performance, shadows, weather and fixes', 'Whiskey (nerofrizzy) · NEAT (clemthohere) · larp-weather-fix (sov87) · Beer (readmet3xt-lab) · DarlingLucia'],
-  ['DualSense, Photo Mode, Discord, mod order', 'Ememas07'],
+  ['DualSense, Photo Mode, Discord, mod order', 'Marc Mas'],
   ['FPS caps, shader progress, launcher', 'CubanLegend · Katkat95'],
 ]
 
