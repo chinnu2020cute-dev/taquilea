@@ -698,6 +698,8 @@ mod sampler {
         stalls: StallFilter,
         /// The host's draws so far at the last frame.
         drawn: u64,
+        /// The draws of the last presents, newest first.
+        draws: [u64; 8],
     }
 
     impl Sampler {
@@ -714,6 +716,7 @@ mod sampler {
                 lows_ms: 0.0,
                 stalls: StallFilter::default(),
                 drawn: crate::draw::drawn(),
+                draws: [0; 8],
             }
         }
 
@@ -749,6 +752,7 @@ mod sampler {
             self.lows_ms = from.lows_ms;
             self.stalls = from.stalls;
             self.drawn = from.drawn;
+            self.draws = from.draws;
         }
     }
 
@@ -938,7 +942,11 @@ mod sampler {
                 s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
             }
             let drawn = crate::draw::drawn();
-            let draws = drawn.checked_sub(s.drawn);
+            // In the native version the draws are counted by another thread than the one that presents: a present may come before its frame's draws
+            // are counted, and the next one sees both. Few draws over eight presents is a loading screen; none at a single one is not.
+            s.draws.rotate_right(1);
+            s.draws[0] = drawn.saturating_sub(s.drawn);
+            let draws = s.draws.iter().copied().max();
             s.drawn = drawn;
             s.note_low(now, ms, draws);
         } else {
