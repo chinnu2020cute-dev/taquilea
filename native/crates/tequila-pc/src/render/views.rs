@@ -2009,6 +2009,9 @@ impl Views {
     /// for constants. Preserve Native's title-address translation for both buffer kinds.
     #[inline]
     pub(super) fn raw_bytes_of(&self, record: &Words) -> Option<(u64, u64)> {
+        if !records::may_be_raw_shader(record) {
+            return None;
+        }
         let (words, memory) = match records::read(&self.shapes, record)? {
             Says::Shader { resource, desc } => match resource.what()? {
                 What::Buffer { address, bytes } => (desc.unwrap_or_else(|| whole_buffer(bytes, false)), address),
