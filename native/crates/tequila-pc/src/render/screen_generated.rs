@@ -664,6 +664,7 @@ impl State {
 
     /// The same up to the present. The window's turn is the caller's.
     fn draws(&mut self, one: One) -> Result<Option<Ready>, String> {
+        self.recover_present()?;
         self.waits_for_what_it_shows()?;
         let Some(frame) = &self.generated.frame else { return Ok(None) };
         let chain = self.chain.as_ref().ok_or("there is no window")?;
@@ -694,7 +695,7 @@ impl State {
         self.air.all[n].keeps.push(Box::new(pictures.clone()));
         self.air.fly(n, self.presents.as_ref().unwrap_or(&self.queue), whose)?;
         self.generated.read[set] = self.air.last[whose as usize];
-        self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
+        self.sheets.sent(self.air.n);
         // (Reflex counts the engine's frames: the first picture shown of each is its present.)
         let first = !frame.begun;
         // (The second goes out at a time of its own, whatever the card is at: it says nothing of what the next frame needs.)

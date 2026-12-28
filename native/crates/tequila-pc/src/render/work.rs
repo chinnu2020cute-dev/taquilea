@@ -149,6 +149,12 @@ impl Work {
         is.store(ENDED, Release);
     }
 
+    fn discarded(&self, number: usize) {
+        if let Some(is) = self.lists.get(number) {
+            is.store(NONE, Release);
+        }
+    }
+
     fn landed(&self, number: usize) {
         if self.lists.get(number).is_some_and(|list| list.swap(NONE, AcqRel) == ENDED) {
             // SAFETY: the answers of this list, which the card has written: the list is through, and is not used again before this call is.
@@ -234,6 +240,13 @@ pub(super) fn window_begins(list: &ID3D12GraphicsCommandList7, number: usize, co
 pub(super) fn window_ends(list: &ID3D12GraphicsCommandList7, number: usize) {
     if let Some(work) = there().filter(|_| number < WINDOWS) {
         work.ends(list, LISTS + number);
+    }
+}
+
+/// This window recording will never execute. In particular, a failed Close may have marked its query as ended.
+pub(super) fn window_discarded(number: usize) {
+    if let Some(work) = there().filter(|_| number < WINDOWS) {
+        work.discarded(LISTS + number);
     }
 }
 
@@ -336,6 +349,45 @@ mod tests {
             sums.share(usual).unwrap()
         };
         assert!([share(false), share(true)].iter().all(|s| (s - 60.0).abs() < 1.5), "{} {}", share(false), share(true));
+    }
+
+    #[test]
+    fn a_discarded_window_query_never_reads_the_previous_list() {
+        let Some(gpu) = super::super::screen::tests::presentation_test_gpu() else {
+            eprintln!("skipped: no D3D12 WARP device for the discarded query test");
+            return;
+        };
+        // Work is local to this test; it never initializes the process-wide clock.
+        let work = Work::new(&gpu.device).expect("timestamps");
+        let number = LISTS + 1;
+        let bytes = 4 << 20;
+        let [from, to] = [(); 2].map(|()| committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE));
+        gpu.run(|list| {
+            work.begins(list, number, true);
+            // SAFETY: buffers of this size, used only by this list.
+            unsafe { list.CopyBufferRegion(&to, 0, &from, 0, bytes) };
+            work.ends(list, number);
+        });
+        work.landed(number);
+        assert_eq!(work.sums().ran.len(), 1, "the earlier, executed list left a real timestamp interval");
+
+        // Record new queries at the same place, without executing them.
+        // SAFETY: a newly created list and allocator, never sent to a queue.
+        let (allocator, list): (ID3D12CommandAllocator, ID3D12GraphicsCommandList) = unsafe {
+            let allocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            (allocator, list)
+        };
+        let list: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+        work.begins(&list, number, true);
+        work.ends(&list, number);
+        assert_eq!(work.lists[number].load(Relaxed), ENDED);
+        work.discarded(number);
+        work.landed(number);
+        assert_eq!(work.sums().ran.len(), 1, "the discarded recording did not count the old interval again");
+        assert_eq!(work.lists[number].load(Relaxed), NONE);
+        drop(list);
+        drop(allocator);
     }
 
     #[test]

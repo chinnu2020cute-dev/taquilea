@@ -36,6 +36,171 @@ impl Shots for Never {
     }
 }
 
+pub(in crate::render) fn presentation_test_gpu() -> Option<Gpu> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
+    // SAFETY: a software device and queue for small synthetic tests only.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+        let description = adapter.GetDesc1().ok()?;
+        assert_ne!(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+        let device = device?;
+        let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+        }).ok()?;
+        println!("synthetic presentation test adapter: WARP (vendor {:04x})", description.VendorId);
+        Some(Gpu { device, queue })
+    }
+}
+
+#[test]
+fn an_unsubmitted_present_list_can_be_recorded_again_without_a_new_fence() {
+    let Some(gpu) = presentation_test_gpu() else {
+        eprintln!("skipped: no D3D12 WARP device for the presentation list test");
+        return;
+    };
+    let mut air = Air::new(&gpu.device).unwrap();
+    // SAFETY: a plain queue creation.
+    let compute = unsafe {
+        gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default()
+        })
+    }.unwrap();
+    for (beside, queue, by) in [(false, &gpu.queue, By::Engine), (true, &compute, By::Beside)] {
+        let i = air.opened(&gpu.device, beside).unwrap();
+        let submitted = Arc::new(());
+        let f = if beside { &mut air.beside[i] } else { &mut air.all[i] };
+        f.keeps.push(Box::new(submitted.clone()));
+        air.fly(i, queue, by).unwrap();
+        let (n, last) = (air.n, air.last);
+        assert!(!air.discard_recording(&gpu.device).unwrap(), "the submitted list is not abandoned");
+        assert_eq!((air.n, air.last), (n, last));
+        assert_eq!(Arc::strong_count(&submitted), 2);
+        let f = if beside { &air.beside[i] } else { &air.all[i] };
+        assert_eq!((f.until, f.by), (last[by as usize], by));
+        air.wait(last[by as usize], by).unwrap();
+
+        let j = air.opened(&gpu.device, beside).unwrap();
+        assert_eq!(i, j);
+        assert_eq!(Arc::strong_count(&submitted), 1);
+        let held = Arc::new(());
+        let f = if beside { &mut air.beside[j] } else { &mut air.all[j] };
+        let (until, previous_by) = (f.until, f.by);
+        f.keeps.push(Box::new(held.clone()));
+        // The recording failed before fly: there is no new GPU work or fence.
+        let again = air.opened(&gpu.device, beside).expect("an abandoned recording can be reused");
+        assert_eq!(again, j);
+        assert_eq!((air.n, air.last), (n, last));
+        let f = if beside { &air.beside[j] } else { &air.all[j] };
+        assert_eq!((f.until, f.by), (until, previous_by));
+        assert!(f.keeps.is_empty());
+        assert_eq!(Arc::strong_count(&held), 1);
+        air.fly(again, queue, by).unwrap();
+        assert_eq!(air.n, n + 1);
+        air.wait(air.last[by as usize], by).unwrap();
+    }
+    assert!(gpu.complaints().is_empty());
+}
+
+#[test]
+fn an_unsubmitted_present_close_failure_does_not_publish_a_fence() {
+    let Some(gpu) = presentation_test_gpu() else {
+        eprintln!("skipped: no D3D12 WARP device for the present close test");
+        return;
+    };
+    let mut air = Air::new(&gpu.device).unwrap();
+    let i = air.open(&gpu.device).unwrap();
+    let (n, last, until, by) = (air.n, air.last, air.all[i].until, air.all[i].by);
+    FAIL_NEXT_PRESENT_CLOSE.set(true);
+    assert_eq!(air.fly(i, &gpu.queue, By::Engine), Err("injected present close failure".into()));
+    assert_eq!((air.n, air.last, air.all[i].until, air.all[i].by), (n, last, until, by));
+    assert_eq!(air.open(&gpu.device).unwrap(), i);
+    air.fly(i, &gpu.queue, By::Engine).unwrap();
+    assert_eq!(air.n, n + 1);
+    air.wait(air.last[By::Engine as usize], By::Engine).unwrap();
+    assert!(gpu.complaints().is_empty());
+}
+
+#[test]
+fn an_unsubmitted_present_sheet_preserves_its_previous_reader() {
+    let Some(gpu) = presentation_test_gpu() else {
+        eprintln!("skipped: no D3D12 WARP device for the panel reservation test");
+        return;
+    };
+    let mut sheets = Sheets::default();
+    let pane = Arc::new(panel([0, 0], [1, 1], 0));
+    Sheet::of(&mut sheets, &gpu.device, &pane, 0).unwrap();
+    sheets.sent(17);
+
+    // The same pane can be recorded while the previous reader has not landed.
+    for _ in 0..2 {
+        Sheet::of(&mut sheets, &gpu.device, &pane, 0).unwrap();
+    }
+    assert_eq!(sheets.all[0].until, u64::MAX);
+    sheets.recover(true);
+    assert_eq!(sheets.all[0].until, 17);
+    assert!(sheets.all[0].previous_until.is_none());
+
+    // An error after submission has no proof that this reader went away.
+    Sheet::of(&mut sheets, &gpu.device, &pane, 0).unwrap();
+    sheets.recover(false);
+    assert_eq!(sheets.all[0].until, u64::MAX);
+    Sheet::of(&mut sheets, &gpu.device, &pane, 0).unwrap();
+    sheets.recover(true);
+    assert_eq!(sheets.all[0].until, u64::MAX);
+    Sheet::of(&mut sheets, &gpu.device, &pane, 0).unwrap();
+    sheets.sent(19);
+    assert_eq!(sheets.all[0].until, 19);
+    assert_eq!(sheets.len(), 1);
+}
+
+#[test]
+fn an_unsubmitted_present_frame_recovers_after_a_draw_or_readback_failure() {
+    let Some(gpu) = presentation_test_gpu() else {
+        eprintln!("skipped: no D3D12 WARP device for the present frame test");
+        return;
+    };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let every = Every::default();
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), hidden,
+        |_| vec![Arc::new(panel([3, 1], [2, 2], 0))]).unwrap();
+    let mut s = lock(&screen.0);
+    s.apart = || false;
+    let scene = 0x100usize;
+    let _held = texture(&gpu, &textures, scene, [64, 32], 28, |_, _| 0xff00_0000);
+    let planes = [plane(&scene, 0)];
+    assert!(s.show(&planes, None).unwrap());
+    let size = s.air.all.len();
+
+    for readback in [false, true] {
+        let (n, last, shown) = (s.air.n, s.air.last, s.shown);
+        let shots = lock(&every.0).len();
+        let why = if readback {
+            FAIL_NEXT_READBACK.set(true);
+            "injected picture readback failure"
+        } else {
+            // This chain and format are already in use. Fail its next draw, not the prewarm on creation.
+            s.pass.made.retain(|((_, draw), _)| *draw != Draw::Picture);
+            FAIL_NEXT_PIPELINE.set(Some(Draw::Picture));
+            "injected pipeline failure"
+        };
+        assert_eq!(s.show(&planes, None), Err(why.into()));
+        assert_eq!((s.air.n, s.air.last, s.shown, lock(&every.0).len()), (n, last, shown, shots));
+        assert!(s.air.recording.is_some(), "the recording failed before it reached the card");
+
+        assert!(s.show(&planes, None).unwrap());
+        assert_eq!((s.shown, lock(&every.0).len()), (shown + 1, shots + 1));
+        assert_eq!(s.air.all.len(), size);
+        assert!(s.air.recording.is_none());
+        assert!(s.sheets.all.iter().all(|s| s.until != u64::MAX && s.previous_until.is_none()));
+        assert_eq!(at(lock(&every.0).last().unwrap(), 40, 20), 0xff00_0000);
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 fn hidden([width, height]: [u32; 2]) -> Option<usize> {
     // SAFETY: a plain creation, with a class of the system's.
     unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, width as i32, height as i32, None, None, None, None) }
